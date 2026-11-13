@@ -2,6 +2,7 @@ target
 .*sw?
 .env
 docker-target
+.tag
 node_modules
 package.json
 package-lock.json
