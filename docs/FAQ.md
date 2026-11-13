@@ -90,8 +90,9 @@ A few things to be aware of:
 * Changing the speed re-sends the effect to the device, so its animation
   restarts from the beginning.
 * Not all device models use the scene parameter format that this feature
-  understands; panels and other non-strip style devices typically won't
-  expose the entity even if their scenes appear to support speed.
+  understands. Strip-style lights and the two-engine H60B0 are covered;
+  panels and lamps such as the H6022 won't expose the entity even if
+  their scenes have a speed setting in the Govee app.
 
 ## The device MAC addresses shown in the logs don't match the MACs on my network!?
 

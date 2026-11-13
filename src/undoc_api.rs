@@ -573,7 +573,7 @@ pub struct LightEffectEntry {
 impl LightEffectEntry {
     /// Parse the speed control info for this effect, if any
     pub fn speed_config(&self) -> Option<SceneSpeedConfig> {
-        scene_speed_config(&self.speed_info)
+        scene_speed_config(&self.speed_info)?.for_scene(&self.scence_param)
     }
 }
 

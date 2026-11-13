@@ -58,6 +58,11 @@ pub struct SceneSpeedPage {
     pub colour_speed: Vec<u8>,
     /// The values for the `brightness_blocks[*].change_speed` fields
     pub brightness: Vec<SceneBrightnessSpeed>,
+    /// The values for the `movement_speed` field of the ripple record
+    /// with this index. Only combined scenes have ripple records.
+    pub ripple_movement: Vec<u8>,
+    /// The values for the `colour_speed` field of that ripple record
+    pub ripple_colour: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,10 +81,16 @@ impl SceneSpeedConfig {
         self.pages
             .iter()
             .flat_map(|p| {
-                [&p.move_in, &p.move_all, &p.colour_speed]
-                    .into_iter()
-                    .chain(p.brightness.iter().map(|b| &b.values))
-                    .map(|v| v.len())
+                [
+                    &p.move_in,
+                    &p.move_all,
+                    &p.colour_speed,
+                    &p.ripple_movement,
+                    &p.ripple_colour,
+                ]
+                .into_iter()
+                .chain(p.brightness.iter().map(|b| &b.values))
+                .map(|v| v.len())
             })
             .max()
             .unwrap_or(0)
@@ -88,6 +99,23 @@ impl SceneSpeedConfig {
     /// Returns true if this scene has a usable speed control
     pub fn has_speed_control(&self) -> bool {
         self.option_count() >= 2
+    }
+
+    /// Restricts the config to the speed fields that exist in the scene.
+    /// The catalog lists ripple speeds for scenes of models that have no
+    /// ripple engine; those can't be applied.
+    /// Returns `None` if no usable speed control remains.
+    pub fn for_scene(mut self, scence_param: &str) -> Option<Self> {
+        let combined = data_encoding::BASE64
+            .decode(scence_param.as_bytes())
+            .is_ok_and(|data| is_combined_scene(&data));
+        if !combined {
+            for page in &mut self.pages {
+                page.ripple_movement.clear();
+                page.ripple_colour.clear();
+            }
+        }
+        self.has_speed_control().then_some(self)
     }
 
     /// The default speed index for the scene; derived from the
@@ -157,8 +185,10 @@ pub fn scene_speed_config(speed_info: &JsonValue) -> Option<SceneSpeedConfig> {
             default_index,
             move_in: parse_byte_array(page_json.get("moveIn")),
             move_all: parse_byte_array(page_json.get("moveAll")),
-            colour_speed: parse_byte_array(page_json.get("colourSpeed")),
+            colour_speed: parse_byte_array(page_json.get("color")),
             brightness,
+            ripple_movement: parse_byte_array(page_json.get("shuiBoWenLiudongSpeed")),
+            ripple_colour: parse_byte_array(page_json.get("shuiBoWenColorSpeed")),
         });
     }
 
@@ -257,6 +287,81 @@ fn parse_layers(data: &[u8]) -> anyhow::Result<Vec<(usize, LayerSpeedOffsets)>> 
     Ok(layers)
 }
 
+/// The offsets of the speed fields within a ripple record body
+const RIPPLE_MOVEMENT_SPEED: usize = 3;
+const RIPPLE_COLOUR_SPEED: usize = 6;
+
+/// A combined scene (H60B0) holds the layers behind two markers, followed
+/// by a section of ripple records for the second light engine:
+/// ```text
+/// [0x51]
+/// [len: u16 BE] [0x0a] [layers, as described above]
+/// [len: u16 BE] [num_ripples: u8]
+/// for each ripple record:
+///   [len: u8]
+///   [effect: u8] [duration: u16] [movement_speed: u8] [movement: u8]
+///   [colour_mode: u8] [colour_speed: u8] ...
+/// ```
+/// For reference, see:
+/// <https://github.com/teh-hippo/ha-govee-led-ble/blob/master/tools/ble/kaitai/speculative/h60b0_scene_body.ksy>
+fn is_combined_scene(data: &[u8]) -> bool {
+    matches!(data, [0x51, _, _, 0x0a, ..])
+}
+
+/// Where the speed fields of a scene are
+struct SceneSpeedOffsets {
+    /// The start of each layer body, and the offsets within it
+    layers: Vec<(usize, LayerSpeedOffsets)>,
+    /// The start of each ripple record body
+    ripples: Vec<usize>,
+}
+
+fn parse_scene(data: &[u8]) -> anyhow::Result<SceneSpeedOffsets> {
+    if !is_combined_scene(data) {
+        return Ok(SceneSpeedOffsets {
+            layers: parse_layers(data)?,
+            ripples: vec![],
+        });
+    }
+
+    const LAYERS_START: usize = 4;
+    let layers_end = 3 + u16::from_be_bytes([data[1], data[2]]) as usize;
+    let mut layers = parse_layers(
+        data.get(LAYERS_START..layers_end)
+            .context("layer section is truncated")?,
+    )?;
+    for (body_start, _) in &mut layers {
+        *body_start += LAYERS_START;
+    }
+
+    let ripples_start = layers_end + 2;
+    let ripples_len = data
+        .get(layers_end..ripples_start)
+        .context("ripple section is missing its length")?;
+    let ripples_len = u16::from_be_bytes([ripples_len[0], ripples_len[1]]) as usize;
+    let section = data
+        .get(ripples_start..ripples_start + ripples_len)
+        .context("ripple section is truncated")?;
+
+    let num_ripples = *section.first().context("ripple section is empty")? as usize;
+    let mut off = 1usize;
+    let mut ripples = vec![];
+    for i in 0..num_ripples {
+        let len = *section
+            .get(off)
+            .with_context(|| format!("ripple record {i} is missing its length"))?
+            as usize;
+        off += 1;
+        if len <= RIPPLE_COLOUR_SPEED || off + len > section.len() {
+            anyhow::bail!("ripple record {i} is truncated");
+        }
+        ripples.push(ripples_start + off);
+        off += len;
+    }
+
+    Ok(SceneSpeedOffsets { layers, ripples })
+}
+
 /// A requested speed for a scene
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneSpeed {
@@ -348,10 +453,32 @@ fn apply_scene_speed_with(
         .decode(scence_param.as_bytes())
         .context("scence_param is not valid base64")?;
 
-    let layers = parse_layers(&data).context("unable to parse scence_param")?;
+    let scene = parse_scene(&data).context("unable to parse scence_param")?;
 
     for page in &config.pages {
-        let (body_start, offsets) = layers
+        let has_layer_speeds = !page.move_in.is_empty()
+            || !page.move_all.is_empty()
+            || !page.colour_speed.is_empty()
+            || page.brightness.iter().any(|block| !block.values.is_empty());
+
+        // In a combined scene, the page is the index of both a layer
+        // and a ripple record; either may be absent
+        if let Some(ripple_start) = scene.ripples.get(page.page) {
+            if !page.ripple_movement.is_empty() {
+                data[ripple_start + RIPPLE_MOVEMENT_SPEED] =
+                    pick(&page.ripple_movement, page.default_index);
+            }
+            if !page.ripple_colour.is_empty() {
+                data[ripple_start + RIPPLE_COLOUR_SPEED] =
+                    pick(&page.ripple_colour, page.default_index);
+            }
+        }
+        if !has_layer_speeds {
+            continue;
+        }
+
+        let (body_start, offsets) = scene
+            .layers
             .get(page.page)
             .with_context(|| format!("speed config references missing layer {}", page.page))?;
 
@@ -493,11 +620,23 @@ mod tests {
 
         // pages without speed option lists are not usable
         let speed_info = json!({
-            "config": "[{\"page\":0,\"color\":[1,2,3]}]",
+            "config": "[{\"page\":0,\"defaultIndex\":1}]",
             "speedIndex": 0,
             "supSpeed": true,
         });
         assert_eq!(scene_speed_config(&speed_info), None);
+    }
+
+    /// The catalog lists the options for the colour speed as `color`
+    #[test]
+    fn test_speed_config_colour_speed() {
+        let speed_info = json!({
+            "config": "[{\"page\":0,\"defaultIndex\":1,\"color\":[128,154,180]}]",
+            "speedIndex": 0,
+            "supSpeed": true,
+        });
+        let config = scene_speed_config(&speed_info).unwrap();
+        assert_eq!(config.pages[0].colour_speed, vec![128, 154, 180]);
     }
 
     #[test]
@@ -593,9 +732,85 @@ mod tests {
                 move_all: vec![],
                 colour_speed: vec![],
                 brightness: vec![],
+                ripple_movement: vec![],
+                ripple_colour: vec![],
             }],
         };
         assert!(apply_scene_speed(RIVER_PARAM, &bad_config, 0).is_err());
+    }
+
+    /// Dusk (H60B0): a combined scene with one layer and one ripple
+    /// record; all of its four speed fields are in page 0
+    const DUSK_PARAM: &str =
+        "UQAlCgEiAAAAAQAB/3sDlxQUAJoUAgAA/0wR/gAAgAAAgAAAAgAB/wASARABAAErWAErAAEC////AP//";
+    const DUSK_SPEED_INFO: &str = r#"{
+        "config": "[{\"defaultIndex\":1,\"page\":0,\"bright\":[{\"brightPage\":\"0\",\"brightValue\":[128,151,173]}],\"color\":[128,154,180],\"shuiBoWenColorSpeed\":[28,43,66],\"shuiBoWenLiudongSpeed\":[30,43,67]}]",
+        "speedIndex": 0,
+        "supSpeed": true
+    }"#;
+
+    #[test]
+    fn test_apply_speed_combined_scene() {
+        const BRIGHTNESS: usize = 15;
+        const COLOUR: usize = 19;
+        const RIPPLE_MOVEMENT: usize = 47;
+        const RIPPLE_COLOUR: usize = 50;
+
+        let speed_info: JsonValue = serde_json::from_str(DUSK_SPEED_INFO).unwrap();
+        let config = scene_speed_config(&speed_info)
+            .unwrap()
+            .for_scene(DUSK_PARAM)
+            .unwrap();
+
+        // The catalog holds the scene at its default speed
+        let original = decode(DUSK_PARAM);
+        assert_eq!(
+            [
+                original[BRIGHTNESS],
+                original[COLOUR],
+                original[RIPPLE_MOVEMENT],
+                original[RIPPLE_COLOUR]
+            ],
+            [151, 154, 43, 43]
+        );
+
+        let fastest = decode(&apply_scene_speed(DUSK_PARAM, &config, 2).unwrap());
+        assert_eq!(
+            [
+                fastest[BRIGHTNESS],
+                fastest[COLOUR],
+                fastest[RIPPLE_MOVEMENT],
+                fastest[RIPPLE_COLOUR]
+            ],
+            [173, 180, 67, 66]
+        );
+
+        let changed: Vec<usize> = (0..original.len())
+            .filter(|&i| original[i] != fastest[i])
+            .collect();
+        assert_eq!(
+            changed,
+            vec![BRIGHTNESS, COLOUR, RIPPLE_MOVEMENT, RIPPLE_COLOUR]
+        );
+
+        let mut truncated = original.clone();
+        truncated.truncate(RIPPLE_COLOUR);
+        let truncated = data_encoding::BASE64.encode(&truncated);
+        assert!(apply_scene_speed(&truncated, &config, 2).is_err());
+    }
+
+    /// The catalog lists ripple speeds for scenes of models that have no
+    /// ripple engine. Those must not count as a speed control.
+    #[test]
+    fn test_ripple_speeds_need_a_combined_scene() {
+        let speed_info = json!({
+            "config": "[{\"page\":0,\"defaultIndex\":1,\"shuiBoWenLiudongSpeed\":[30,43,67]}]",
+            "supSpeed": true,
+        });
+        let config = scene_speed_config(&speed_info).unwrap();
+
+        assert!(config.clone().for_scene(DUSK_PARAM).is_some());
+        assert_eq!(config.for_scene(RIVER_PARAM), None);
     }
 
     #[test]
