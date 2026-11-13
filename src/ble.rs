@@ -451,6 +451,28 @@ impl ScenePrefixRules {
     }
 }
 
+/// The H60B0 has two light engines, and its scenes carry a section for
+/// each: `51 <u16 length of the first section> <first section> <second
+/// section>`, where the first section starts with the same 0x0a marker
+/// as the scenes of models that have a single engine.
+///
+/// The device expects 0x5a as the command type in place of both markers,
+/// and the length reduced by the marker that is no longer part of it.
+///
+/// Derived from the H60B0 support in
+/// <https://github.com/teh-hippo/ha-govee-led-ble>
+fn h60b0_combined_scene(params: &[u8]) -> Option<Vec<u8>> {
+    let [0x51, hi, lo, 0x0a, sections @ ..] = params else {
+        return None;
+    };
+    let len = u16::from_be_bytes([*hi, *lo]).checked_sub(1)?;
+
+    let mut result = vec![0x5a];
+    result.extend_from_slice(&len.to_be_bytes());
+    result.extend_from_slice(sections);
+    Some(result)
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct SetSceneCode {
     code: u16,
@@ -473,8 +495,22 @@ impl SetSceneCode {
     fn encode(&self) -> anyhow::Result<Vec<u8>> {
         let bytes = data_encoding::BASE64.decode(self.scence_param.as_bytes())?;
 
+        let hi = (self.code >> 8) as u8;
+        let lo = (self.code & 0xff) as u8;
+        let select_scene = finish(vec![0x33, 0x05, 0x04, lo, hi]);
+
+        if bytes.is_empty() {
+            // The scene is built in to the device, so there are no
+            // parameters to upload ahead of selecting it. Some models
+            // (eg: H60B0) do not apply the scene if we upload nothing.
+            return Ok(select_scene);
+        }
+
         let rules = ScenePrefixRules::for_sku(&self.sku);
-        let bytes = rules.apply(bytes);
+        let bytes = match (self.sku.as_str(), h60b0_combined_scene(&bytes)) {
+            ("H60B0", Some(combined)) => combined,
+            _ => rules.apply(bytes),
+        };
 
         let mut data = vec![rules.line_prefix, 0x00, 0x01, 0x00 /* line count */];
         let mut num_lines = 0u8;
@@ -506,9 +542,7 @@ impl SetSceneCode {
         }
 
         // and finally encode the scene code as the final packet "line"
-        let hi = (self.code >> 8) as u8;
-        let lo = (self.code & 0xff) as u8;
-        padded.append(&mut finish(vec![0x33, 0x05, 0x04, lo, hi]));
+        padded.append(&mut select_scene.clone());
         Ok(padded)
     }
 
@@ -724,6 +758,52 @@ a3 ff 00 01 ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 5d
 33 05 04 21 21 00 00 00 00 00 00 00 00 00 00 00 00 00 00 32
 "
         );
+    }
+
+    /// The H60B0 scenes hold two sections behind a 0x51 marker. The device
+    /// wants them uploaded as command type 0x5a, without the markers.
+    #[test]
+    fn scene_command_h60b0() {
+        const WHEAT_WAVE_SCENCE_PARAM: &str =
+            "UQAhCgEeAAAAAQIB/zcBgBQUAIAUAf+jMBAA2AAAgAABAQD/AA8BDQMADgIyATIAAQH///4=";
+        const WHEAT_WAVE_SCENE_CODE: u16 = 14183;
+
+        let command = SetSceneCode::new(
+            WHEAT_WAVE_SCENE_CODE,
+            WHEAT_WAVE_SCENCE_PARAM.to_string(),
+            "H60B0".to_string(),
+        );
+
+        k9::snapshot!(
+            scene_hex(&command),
+            "
+a3 00 01 04 5a 00 20 01 1e 00 00 00 01 02 01 ff 37 01 80 88
+a3 01 14 14 00 80 14 01 ff a3 30 10 00 d8 00 00 80 00 01 12
+a3 02 01 00 ff 00 0f 01 0d 03 00 0e 02 32 01 32 00 01 01 52
+a3 ff ff ff fe 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a2
+33 05 04 67 37 00 00 00 00 00 00 00 00 00 00 00 00 00 00 62
+"
+        );
+
+        // The same parameters keep the generic encoding on other models
+        let other = SetSceneCode::new(
+            WHEAT_WAVE_SCENE_CODE,
+            WHEAT_WAVE_SCENCE_PARAM.to_string(),
+            "H6199".to_string(),
+        );
+        assert!(scene_hex(&other).starts_with("a3 00 01 04 02 51 00 21 0a"));
+    }
+
+    /// A scene without parameters is selected by its code alone.
+    #[test]
+    fn scene_command_without_params() {
+        for sku in ["H60B0", "H6022", "H6199"] {
+            let command = SetSceneCode::new(10, String::new(), sku.to_string());
+            k9::assert_equal!(
+                scene_hex(&command),
+                "33 05 04 0a 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 38"
+            );
+        }
     }
 
     /// A model with no entry in the table keeps the previous generic encoding.
