@@ -41,6 +41,33 @@ use serde_json::Value as JsonValue;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneSpeedConfig {
     pub pages: Vec<SceneSpeedPage>,
+    /// Set instead of `pages` for scenes whose layers each have a
+    /// single speed
+    pub layer_speeds: Option<LayerSpeeds>,
+}
+
+/// The speed control of a scene in the format used by the H6022.
+/// Each layer has one speed, and the catalog lists the role of each
+/// layer in layer order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerSpeeds {
+    /// The slowest and fastest speed that the control offers
+    pub range: (u8, u8),
+    pub roles: Vec<LayerSpeedRole>,
+}
+
+/// The catalog tags each layer with a number whose meaning isn't
+/// documented. These roles are inferred from its data: the speed of a
+/// layer tagged 1 is always within the range of the control, that of a
+/// layer tagged 2 often isn't, and layers tagged 0 are mostly static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerSpeedRole {
+    /// The layer keeps its speed
+    Fixed,
+    /// The control sets the speed of the layer
+    Primary,
+    /// The layer keeps its speed relative to that of the primary layer
+    Relative,
 }
 
 /// Speed control info for a single layer of a scene.  The `page`
@@ -98,7 +125,7 @@ impl SceneSpeedConfig {
 
     /// Returns true if this scene has a usable speed control
     pub fn has_speed_control(&self) -> bool {
-        self.option_count() >= 2
+        self.option_count() >= 2 || self.layer_speeds.is_some()
     }
 
     /// Restricts the config to the speed fields that exist in the scene.
@@ -106,10 +133,14 @@ impl SceneSpeedConfig {
     /// ripple engine; those can't be applied.
     /// Returns `None` if no usable speed control remains.
     pub fn for_scene(mut self, scence_param: &str) -> Option<Self> {
-        let combined = data_encoding::BASE64
-            .decode(scence_param.as_bytes())
-            .is_ok_and(|data| is_combined_scene(&data));
-        if !combined {
+        let data = data_encoding::BASE64.decode(scence_param.as_bytes()).ok()?;
+        if let Some(speeds) = &self.layer_speeds {
+            let layers = single_speed_offsets(&data).ok()?;
+            if layers.len() != speeds.roles.len() {
+                return None;
+            }
+        }
+        if !is_combined_scene(&data) {
             for page in &mut self.pages {
                 page.ripple_movement.clear();
                 page.ripple_colour.clear();
@@ -146,9 +177,15 @@ pub fn scene_speed_config(speed_info: &JsonValue) -> Option<SceneSpeedConfig> {
         return None;
     }
 
-    // The config is a JSON array that has itself been serialized as a string
+    // The config is JSON that has itself been serialized as a string
     let config_text = speed_info.get("config")?.as_str()?;
     let pages_json: JsonValue = serde_json::from_str(config_text).ok()?;
+    if pages_json.is_object() {
+        return Some(SceneSpeedConfig {
+            pages: vec![],
+            layer_speeds: Some(parse_layer_speeds(&pages_json)?),
+        });
+    }
     let pages = pages_json.as_array()?;
 
     let mut result = vec![];
@@ -192,13 +229,169 @@ pub fn scene_speed_config(speed_info: &JsonValue) -> Option<SceneSpeedConfig> {
         });
     }
 
-    let config = SceneSpeedConfig { pages: result };
+    let config = SceneSpeedConfig {
+        pages: result,
+        layer_speeds: None,
+    };
 
     if !config.has_speed_control() {
         return None;
     }
 
     Some(config)
+}
+
+/// Parses a config of the form
+/// `{"speed":{"speeds":[[60,0],[55,2],[75,1]],"range":[2,90]},"speedType":2}`.
+/// `speeds` holds the speed and the role of each layer, in layer order.
+fn parse_layer_speeds(config: &JsonValue) -> Option<LayerSpeeds> {
+    let speed = config.get("speed")?;
+
+    let range = parse_byte_array(speed.get("range"));
+    let &[min, max] = range.as_slice() else {
+        return None;
+    };
+    if min >= max {
+        return None;
+    }
+
+    let mut roles = vec![];
+    for entry in speed.get("speeds")?.as_array()? {
+        roles.push(match entry.get(1)?.as_u64()? {
+            0 => LayerSpeedRole::Fixed,
+            1 => LayerSpeedRole::Primary,
+            2 => LayerSpeedRole::Relative,
+            _ => return None,
+        });
+    }
+    if !roles.contains(&LayerSpeedRole::Primary) {
+        return None;
+    }
+
+    Some(LayerSpeeds {
+        range: (min, max),
+        roles,
+    })
+}
+
+/// Locates the speed of each layer of a scene in the format used by the
+/// H6022:
+/// ```text
+/// [0x41]
+/// [background: r, g, b] [brightness: u8] [show_type: u8] [num_layers: u8]
+/// for each layer:
+///   [len: u16 LE]
+///   [kind: u8]
+///   [len of the colour groups, including their count: u16 LE]
+///   [num_groups: u8]
+///   for each colour group:
+///     [num_pixels: u8] [r, g, b] [pixel index: u8 * num_pixels]
+///   [speed: u8]
+///   [brightness, action, priority, duration and padding: 10 * u8]
+/// ```
+/// Govee doesn't document this format. The layout was derived from the
+/// scenes in their catalog, all of which it fits; the speed listed for a
+/// layer in the catalog's `speedInfo` is the value of its speed byte.
+fn single_speed_offsets(data: &[u8]) -> anyhow::Result<Vec<usize>> {
+    let [0x41, _, _, _, _, _, num_layers, ..] = data else {
+        anyhow::bail!("not a scene with one speed per layer");
+    };
+
+    let mut off = 7usize;
+    let mut speeds = vec![];
+    for i in 0..*num_layers as usize {
+        let u16_at = |at: usize| {
+            data.get(at..at + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .with_context(|| format!("layer {i} is truncated"))
+        };
+
+        let body_start = off + 2;
+        let body_end = body_start + u16_at(off)?;
+        let speed = body_start + 3 + u16_at(body_start + 1)?;
+
+        // Walk the colour groups to verify that they end where
+        // their overall length says that they do
+        let mut group = body_start + 4;
+        for _ in 0..*data
+            .get(body_start + 3)
+            .with_context(|| format!("layer {i} is truncated"))?
+        {
+            group += 4 + *data
+                .get(group)
+                .with_context(|| format!("layer {i} is truncated"))?
+                as usize;
+        }
+        if group != speed || speed >= body_end || body_end > data.len() {
+            anyhow::bail!("layer {i} is malformed");
+        }
+
+        speeds.push(speed);
+        off = body_end;
+    }
+
+    if off != data.len() {
+        anyhow::bail!("scene param has unexpected trailing data");
+    }
+
+    Ok(speeds)
+}
+
+/// Map a speed percentage onto the range of a speed control: 50% is
+/// `default`, 0% and 100% are the ends of the range.
+fn speed_in_range(default: u8, (min, max): (u8, u8), percent: u8) -> u8 {
+    let default = default.clamp(min, max) as i32;
+    let percent = percent.min(100) as i32;
+    let (from, to, step) = if percent <= 50 {
+        (min as i32, default, percent)
+    } else {
+        (default, max as i32, percent - 50)
+    };
+    (from + ((to - from) * step * 2 + 50).div_euclid(100)) as u8
+}
+
+/// Rewrites the speed of each layer according to its role, returning the
+/// updated base64 encoded parameter. Every other byte is preserved.
+fn apply_layer_speeds(
+    scence_param: &str,
+    speeds: &LayerSpeeds,
+    percent: u8,
+) -> anyhow::Result<String> {
+    let mut data = data_encoding::BASE64
+        .decode(scence_param.as_bytes())
+        .context("scence_param is not valid base64")?;
+
+    let offsets = single_speed_offsets(&data).context("unable to parse scence_param")?;
+    if offsets.len() != speeds.roles.len() {
+        anyhow::bail!(
+            "speed config lists {} layers, but the scene has {}",
+            speeds.roles.len(),
+            offsets.len()
+        );
+    }
+
+    let primary = offsets
+        .iter()
+        .zip(&speeds.roles)
+        .find(|(_, role)| **role == LayerSpeedRole::Primary)
+        .map(|(offset, _)| data[*offset])
+        .context("speed config has no primary layer")?;
+    let target = speed_in_range(primary, speeds.range, percent);
+
+    for (&offset, role) in offsets.iter().zip(&speeds.roles) {
+        let current = data[offset];
+        data[offset] = match role {
+            LayerSpeedRole::Fixed => current,
+            LayerSpeedRole::Primary => speed_in_range(current, speeds.range, percent),
+            LayerSpeedRole::Relative if primary == 0 || current == 0 => current,
+            LayerSpeedRole::Relative => {
+                let scaled = (current as u32 * target as u32 + primary as u32 / 2) / primary as u32;
+                scaled.clamp(1, 100) as u8
+            }
+        };
+    }
+
+    Ok(data_encoding::BASE64.encode(&data))
 }
 
 /// The absolute byte offsets of the speed fields within a layer body
@@ -374,6 +567,15 @@ pub enum SceneSpeed {
 
 impl SceneSpeed {
     pub fn apply(&self, scence_param: &str, config: &SceneSpeedConfig) -> anyhow::Result<String> {
+        if let Some(speeds) = &config.layer_speeds {
+            return match *self {
+                Self::Percent(percent) => apply_layer_speeds(scence_param, speeds, percent),
+                Self::Option(_) => anyhow::bail!(
+                    "this scene has a continuous speed range rather than \
+                     speed options; use a percentage"
+                ),
+            };
+        }
         match *self {
             Self::Option(index) => apply_scene_speed(scence_param, config, index),
             Self::Percent(percent) => apply_scene_speed_percent(scence_param, config, percent),
@@ -735,8 +937,86 @@ mod tests {
                 ripple_movement: vec![],
                 ripple_colour: vec![],
             }],
+            layer_speeds: None,
         };
         assert!(apply_scene_speed(RIVER_PARAM, &bad_config, 0).is_err());
+    }
+
+    /// Firefly (H6022): three layers with one speed each. The catalog
+    /// lists them as fixed, relative and primary, in that order.
+    const FIREFLY_PARAM: &str = "QQBbJDIAAxgAAwoAAQXj5RYOF05VdTxQAAAC//8AAAAAFwADCQABBL/SAA4iYWg3MgcAAf//AAAAABYAAwgAAQP/0gAfSV9LWgQAAf//AAAAAA==";
+    const FIREFLY_SPEED_INFO: &str = r#"{
+        "config": "{\"speed\":{\"speeds\":[[60,0],[55,2],[75,1]],\"range\":[2,90]},\"speedType\":2}",
+        "speedIndex": 0,
+        "supSpeed": true
+    }"#;
+
+    #[test]
+    fn test_apply_layer_speeds() {
+        const SPEEDS: [usize; 3] = [22, 47, 71];
+        let speeds_of = |param: &str| {
+            let data = decode(param);
+            SPEEDS.map(|offset| data[offset])
+        };
+
+        let speed_info: JsonValue = serde_json::from_str(FIREFLY_SPEED_INFO).unwrap();
+        let config = scene_speed_config(&speed_info)
+            .unwrap()
+            .for_scene(FIREFLY_PARAM)
+            .unwrap();
+        assert_eq!(
+            config.layer_speeds,
+            Some(LayerSpeeds {
+                range: (2, 90),
+                roles: vec![
+                    LayerSpeedRole::Fixed,
+                    LayerSpeedRole::Relative,
+                    LayerSpeedRole::Primary
+                ],
+            })
+        );
+
+        assert_eq!(speeds_of(FIREFLY_PARAM), [60, 55, 75]);
+
+        let apply = |percent| SceneSpeed::Percent(percent).apply(FIREFLY_PARAM, &config);
+        assert_eq!(apply(50).unwrap(), FIREFLY_PARAM);
+        // The primary layer takes the ends of the range, and the
+        // relative layer keeps its 55:75 ratio to it
+        assert_eq!(speeds_of(&apply(100).unwrap()), [60, 66, 90]);
+        assert_eq!(speeds_of(&apply(0).unwrap()), [60, 1, 2]);
+        assert_eq!(speeds_of(&apply(75).unwrap()), [60, 61, 83]);
+
+        let original = decode(FIREFLY_PARAM);
+        let fastest = decode(&apply(100).unwrap());
+        let changed: Vec<usize> = (0..original.len())
+            .filter(|&i| original[i] != fastest[i])
+            .collect();
+        assert_eq!(changed, vec![47, 71]);
+
+        // There are no discrete options to pick from
+        assert!(SceneSpeed::Option(1).apply(FIREFLY_PARAM, &config).is_err());
+
+        // The config must describe the layers that the scene has
+        assert_eq!(config.clone().for_scene(RIVER_PARAM), None);
+        let mut truncated = original.clone();
+        truncated.truncate(SPEEDS[2]);
+        let truncated = data_encoding::BASE64.encode(&truncated);
+        assert_eq!(config.clone().for_scene(&truncated), None);
+        assert!(SceneSpeed::Percent(100).apply(&truncated, &config).is_err());
+    }
+
+    /// Some H6022 scenes are flagged as supporting speed, but list no
+    /// speeds to choose from
+    #[test]
+    fn test_layer_speeds_need_a_primary_layer() {
+        for config in [
+            r#"{"speeds":[{"speeds":[],"defIndex":0}]}"#,
+            r#"{"speed":{"speeds":[[60,0],[55,2]],"range":[2,90]},"speedType":2}"#,
+            r#"{"speed":{"speeds":[[75,1]],"range":[90,90]},"speedType":2}"#,
+        ] {
+            let speed_info = json!({ "config": config, "supSpeed": true });
+            assert_eq!(scene_speed_config(&speed_info), None, "{config}");
+        }
     }
 
     /// Dusk (H60B0): a combined scene with one layer and one ripple
