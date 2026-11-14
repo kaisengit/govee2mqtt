@@ -110,6 +110,15 @@ Home Assistant last asked for, rather than changes that you make in the
 Govee app. On the H60B0, switching on the Ripple Light switches off the
 Lower Light and vice versa, as it does in the Govee app.
 
+A single segment can't be switched off: its lowest brightness is 1%.
+Switching a segment off in Home Assistant sets that, and switching it on
+again restores the brightness that it had.
+
+Switching off a segment or one of the lights of the H60B0 is ignored
+while the device as a whole is off or is being switched off. Otherwise,
+turning off all the lights of a room would leave them off the next time
+that the device is switched on.
+
 ## The device MAC addresses shown in the logs don't match the MACs on my network!?
 
 Govee device IDs are not network MAC addresses. For some devices the device ID

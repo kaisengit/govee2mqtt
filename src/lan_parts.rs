@@ -35,6 +35,65 @@ pub fn segment_brightness(segment: u32, percent: u8) -> Vec<u8> {
     vec![0x33, 0x05, 0x15, 0x02, percent.min(100), lo, hi]
 }
 
+/// The device has no way to switch a single segment off;
+/// this is as dark as a segment gets
+const MIN_SEGMENT_BRIGHTNESS: u8 = 1;
+
+/// What we last asked of the brightness of a segment, so that
+/// switching it on again restores the brightness that it had
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentLevel {
+    pub brightness: u8,
+    pub off: bool,
+}
+
+/// Computes the packets for a Home Assistant light command for a segment.
+/// `previous` is the level returned by the previous command for it, if any.
+pub fn segment_command(
+    segment: u32,
+    previous: Option<SegmentLevel>,
+    on: bool,
+    color: Option<DeviceColor>,
+    brightness: Option<u8>,
+) -> (Vec<Vec<u8>>, SegmentLevel) {
+    let remembered = previous.map(|level| level.brightness).unwrap_or(100);
+
+    if !on {
+        return (
+            vec![segment_brightness(segment, MIN_SEGMENT_BRIGHTNESS)],
+            SegmentLevel {
+                brightness: remembered,
+                off: true,
+            },
+        );
+    }
+
+    let brightness = match (brightness, previous) {
+        (Some(brightness), _) => Some(brightness.max(MIN_SEGMENT_BRIGHTNESS)),
+        (None, Some(level)) if level.off => Some(level.brightness),
+        // Switched on without knowing what we did to the segment
+        // before, eg: because we have been restarted since
+        (None, None) if color.is_none() => Some(100),
+        _ => None,
+    };
+
+    let mut packets = vec![];
+    if let Some(color) = color {
+        packets.push(segment_color(segment, color));
+    }
+    if let Some(brightness) = brightness {
+        packets.push(segment_brightness(segment, brightness));
+    }
+
+    (
+        packets,
+        SegmentLevel {
+            brightness: brightness.unwrap_or(remembered),
+            off: false,
+        },
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneKind {
     /// A single source of colored light
@@ -181,6 +240,47 @@ mod tests {
         );
         assert_eq!(hex(segment_brightness(2, 40)), "33051502280400");
         assert_eq!(hex(segment_brightness(14, 200)), "33051502640040");
+    }
+
+    #[test]
+    fn segment_off_is_lowest_brightness_and_on_restores() {
+        let hexes = |packets: Vec<Vec<u8>>| packets.into_iter().map(hex).collect::<Vec<_>>();
+
+        let (packets, level) = segment_command(2, None, true, None, Some(40));
+        assert_eq!(hexes(packets), ["33051502280400"]);
+
+        let (packets, level) = segment_command(2, Some(level), false, None, None);
+        assert_eq!(hexes(packets), ["33051502010400"]);
+
+        // Off twice must not lose the brightness to restore
+        let (_, level) = segment_command(2, Some(level), false, None, None);
+
+        let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None);
+        assert_eq!(
+            hexes(packets),
+            ["3305150101020300000000000400", "33051502280400"]
+        );
+
+        // Already on: a color leaves the brightness alone, and
+        // switching on again has nothing to do
+        let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None);
+        assert_eq!(hexes(packets), ["3305150101020300000000000400"]);
+        let (packets, level) = segment_command(2, Some(level), true, None, None);
+        assert!(packets.is_empty());
+        assert_eq!(
+            level,
+            SegmentLevel {
+                brightness: 40,
+                off: false
+            }
+        );
+
+        // With no record of the segment, switching it on makes it bright,
+        // but a color alone leaves its brightness alone
+        let (packets, _) = segment_command(2, None, true, None, None);
+        assert_eq!(hexes(packets), ["33051502640400"]);
+        let (packets, _) = segment_command(2, None, true, Some(COLOR), None);
+        assert_eq!(hexes(packets), ["3305150101020300000000000400"]);
     }
 
     #[test]

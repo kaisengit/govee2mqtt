@@ -387,9 +387,12 @@ async fn mqtt_light_command(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let device = state.resolve_device_for_control(&id).await?;
-
     let command: HassLightCommand = serde_json::from_str(&payload)?;
+    if command.state == "OFF" {
+        state.note_power_off_request(&id).await;
+    }
+
+    let device = state.resolve_device_for_control(&id).await?;
     log::info!("Command for {device}: {payload}");
 
     let is_light = device.device_type() == DeviceType::Light;
@@ -542,32 +545,38 @@ async fn mqtt_light_segment_command(
     Params(IdAndSeg { id, segment }): Params<IdAndSeg>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let device = state.resolve_device_for_control(&id).await?;
     let segment: u32 = segment.parse()?;
-
     let command: HassLightCommand = from_json(&payload)?;
-    log::info!("Command for {device} segment {segment}: {payload}");
+    let on = command.state != "OFF";
 
-    if device.http_device_info.is_none() {
-        if let Some(count) = crate::lan_parts::segment_count(&device.sku) {
-            if segment >= count {
-                anyhow::bail!("{device} has no segment {segment}");
-            }
+    // Without the Platform API, we control the segments of those
+    // models that accept segment packets via the LAN API
+    let target = state.resolve_device_read_only(&id).await?;
+    let lan_segments = match &target.http_device_info {
+        None => crate::lan_parts::segment_count(&target.sku),
+        Some(_) => None,
+    };
 
-            // As with the Platform API below, turning a segment off
-            // does nothing
-            let mut packets = vec![];
-            if let Some(color) = command.color {
-                packets.push(crate::lan_parts::segment_color(segment, color));
-            }
-            if let Some(brightness) = command.brightness {
-                packets.push(crate::lan_parts::segment_brightness(segment, brightness));
-            }
-            if packets.is_empty() {
+    let device = if lan_segments.is_some() && !on {
+        match state.resolve_device_for_part_off(&id).await? {
+            Some(device) => device,
+            None => {
+                log::info!("Ignoring OFF for {target} segment {segment}: the device is off");
                 return Ok(());
             }
-            return state.device_send_lan_packets(&device, packets).await;
         }
+    } else {
+        state.resolve_device_for_control(&id).await?
+    };
+    log::info!("Command for {device} segment {segment}: {payload}");
+
+    if let Some(count) = lan_segments {
+        if segment >= count {
+            anyhow::bail!("{device} has no segment {segment}");
+        }
+        return state
+            .device_lan_segment_command(&device, segment, on, command.color, command.brightness)
+            .await;
     }
 
     if let Some(client) = state.get_platform_client().await {

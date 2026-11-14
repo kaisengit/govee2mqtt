@@ -1,5 +1,6 @@
 use crate::ble::{Base64HexBytes, SetHumidifierMode, SetHumidifierNightlightParams};
 use crate::lan_api::{Client as LanClient, DeviceStatus as LanDeviceStatus, LanDevice};
+use crate::lan_parts::SegmentLevel;
 use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient};
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
@@ -22,6 +23,10 @@ pub struct State {
     /// Counts the control requests made for each device, so that a
     /// brightness transition can tell when a newer request supersedes it.
     control_generation_by_id: Mutex<HashMap<String, u64>>,
+    /// When each device was last asked to power off as a whole
+    power_off_requested_by_id: Mutex<HashMap<String, Instant>>,
+    /// What we last asked of each segment that we control via the LAN API
+    segment_levels: Mutex<HashMap<(String, u32), SegmentLevel>>,
     lan_client: Mutex<Option<LanClient>>,
     platform_client: Mutex<Option<GoveeApiClient>>,
     undoc_client: Mutex<Option<GoveeUndocumentedApi>>,
@@ -32,6 +37,13 @@ pub struct State {
 }
 
 pub type StateHandle = Arc<State>;
+
+/// How long the "off" for a part of a device waits for an "off" for the
+/// device itself that was sent at the same time
+const PART_OFF_SETTLE: Duration = Duration::from_millis(500);
+/// How long after a device was asked to power off we still consider
+/// an "off" for one of its parts to belong to that request
+const POWER_OFF_WINDOW: Duration = Duration::from_secs(10);
 
 impl State {
     pub fn new() -> Self {
@@ -116,6 +128,59 @@ impl State {
         };
 
         self.coordinate(device, generation).await
+    }
+
+    /// Records that the device is about to be asked to power off as a
+    /// whole. Call this as soon as the request is known, before waiting
+    /// for the device; see `resolve_device_for_part_off`.
+    pub async fn note_power_off_request(&self, label: &str) {
+        if let Some(device) = self.resolve_device(label).await {
+            self.power_off_requested_by_id
+                .lock()
+                .await
+                .insert(device.id, Instant::now());
+        }
+    }
+
+    /// Resolve a device in order to switch off one of its parts, such as
+    /// a segment or a zone.
+    /// Returns None if the device as a whole is off or is being powered
+    /// off, in which case the part must be left as it is.
+    ///
+    /// When Home Assistant turns off a group of lights, it sends "off" to
+    /// the device and to each of its parts, in no particular order. If we
+    /// acted on those for the parts, they would still be off when the
+    /// device is next powered on.
+    pub async fn resolve_device_for_part_off(
+        self: &Arc<Self>,
+        label: &str,
+    ) -> anyhow::Result<Option<Coordinator>> {
+        // Allow for the request for the device to arrive after this one
+        sleep(PART_OFF_SETTLE).await;
+        let coordinator = self.resolve_device_for_control(label).await?;
+
+        let requested = self
+            .power_off_requested_by_id
+            .lock()
+            .await
+            .get(&coordinator.id)
+            .copied();
+        if requested.is_some_and(|at| at.elapsed() < POWER_OFF_WINDOW) {
+            return Ok(None);
+        }
+
+        // Look at the current state, rather than that from before we
+        // waited for our turn to control the device
+        let is_off = self
+            .device_by_id(&coordinator.id)
+            .await
+            .and_then(|device| device.device_state())
+            .is_some_and(|state| !state.on);
+        if is_off {
+            return Ok(None);
+        }
+
+        Ok(Some(coordinator))
     }
 
     /// Resolve a device on behalf of a transition that was started by
@@ -795,6 +860,28 @@ impl State {
         lan_dev.send_real(encoded).await
     }
 
+    /// Applies a Home Assistant light command to a segment of a device
+    /// via the LAN API
+    pub async fn device_lan_segment_command(
+        &self,
+        device: &Device,
+        segment: u32,
+        on: bool,
+        color: Option<crate::lan_api::DeviceColor>,
+        brightness: Option<u8>,
+    ) -> anyhow::Result<()> {
+        let key = (device.id.clone(), segment);
+        let previous = self.segment_levels.lock().await.get(&key).copied();
+
+        let (packets, level) =
+            crate::lan_parts::segment_command(segment, previous, on, color, brightness);
+        if !packets.is_empty() {
+            self.device_send_lan_packets(device, packets).await?;
+        }
+        self.segment_levels.lock().await.insert(key, level);
+        Ok(())
+    }
+
     // Take care not to call this while you hold a mutable device
     // reference, as that will deadlock!
     pub async fn notify_of_state_change(self: &Arc<Self>, device_id: &str) -> anyhow::Result<()> {
@@ -850,6 +937,23 @@ mod tests {
         drop(state.resolve_device_for_control(ID).await.unwrap());
         assert!(state
             .resolve_device_for_transition(ID, generation)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn part_off_is_skipped_while_device_powers_off() {
+        let state = state_with_device().await;
+        assert!(state
+            .resolve_device_for_part_off(ID)
+            .await
+            .unwrap()
+            .is_some());
+
+        state.note_power_off_request(ID).await;
+        assert!(state
+            .resolve_device_for_part_off(ID)
             .await
             .unwrap()
             .is_none());

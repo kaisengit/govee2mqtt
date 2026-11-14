@@ -107,18 +107,26 @@ pub async fn mqtt_zone_light_command(
     Params(IdAndZone { id, zone }): Params<IdAndZone>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let device = state.resolve_device_for_control(&id).await?;
-    let zone = lan_parts::zone(&device.sku, &zone)
-        .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
-
     let command: ZoneLightCommand = from_json(&payload)?;
-    log::info!("Command for {device} {}: {payload}", zone.name);
 
     if command.state == "OFF" {
+        let Some(device) = state.resolve_device_for_part_off(&id).await? else {
+            log::info!("Ignoring OFF for zone {zone} of {id}: the device is off");
+            return Ok(());
+        };
+        let zone = lan_parts::zone(&device.sku, &zone)
+            .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
+        log::info!("Command for {device} {}: {payload}", zone.name);
+
         return state
             .device_send_lan_packets(&device, vec![zone.power(false)])
             .await;
     }
+
+    let device = state.resolve_device_for_control(&id).await?;
+    let zone = lan_parts::zone(&device.sku, &zone)
+        .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
+    log::info!("Command for {device} {}: {payload}", zone.name);
 
     // The zones can only light up while the device as a whole is on
     if device.device_state().is_some_and(|s| !s.on) {
