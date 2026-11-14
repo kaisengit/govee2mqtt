@@ -11,6 +11,8 @@ use crate::hass_mqtt::select::{SceneModeSelect, WorkModeSelect};
 use crate::hass_mqtt::sensor::{CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic};
 use crate::hass_mqtt::switch::CapabilitySwitch;
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
+use crate::hass_mqtt::zone::{RippleSpeedNumber, ZoneLight};
+use crate::lan_parts;
 use crate::platform_api::{DeviceCapability, DeviceCapabilityKind, DeviceType};
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, oneclick_topic, purge_cache_topic};
@@ -220,6 +222,21 @@ pub async fn enumerate_entities_for_device(
             for n in segments {
                 entities.add(DeviceLight::for_device(d, state, Some(n)).await?);
             }
+        }
+    } else if d.lan_device.is_some() {
+        // Without the Platform API, we can still control the segments
+        // of those models that accept segment packets via the LAN API
+        for n in 0..lan_parts::segment_count(&d.sku).unwrap_or(0) {
+            entities.add(DeviceLight::for_device(d, state, Some(n)).await?);
+        }
+    }
+
+    if d.lan_device.is_some() {
+        for zone in lan_parts::zones(&d.sku) {
+            entities.add(ZoneLight::new(d, zone));
+        }
+        if lan_parts::ripple_zone(&d.sku).is_some() {
+            entities.add(RippleSpeedNumber::new(d));
         }
     }
     Ok(())

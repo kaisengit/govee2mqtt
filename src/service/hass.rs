@@ -5,6 +5,7 @@ use crate::hass_mqtt::humidifier::{mqtt_device_set_work_mode, mqtt_humidifier_se
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::number::mqtt_number_command;
 use crate::hass_mqtt::select::mqtt_set_mode_scene;
+use crate::hass_mqtt::zone::{mqtt_ripple_speed_command, mqtt_zone_light_command};
 use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
 use crate::platform_api::{from_json, DeviceType};
@@ -547,6 +548,28 @@ async fn mqtt_light_segment_command(
     let command: HassLightCommand = from_json(&payload)?;
     log::info!("Command for {device} segment {segment}: {payload}");
 
+    if device.http_device_info.is_none() {
+        if let Some(count) = crate::lan_parts::segment_count(&device.sku) {
+            if segment >= count {
+                anyhow::bail!("{device} has no segment {segment}");
+            }
+
+            // As with the Platform API below, turning a segment off
+            // does nothing
+            let mut packets = vec![];
+            if let Some(color) = command.color {
+                packets.push(crate::lan_parts::segment_color(segment, color));
+            }
+            if let Some(brightness) = command.brightness {
+                packets.push(crate::lan_parts::segment_brightness(segment, brightness));
+            }
+            if packets.is_empty() {
+                return Ok(());
+            }
+            return state.device_send_lan_packets(&device, packets).await;
+        }
+    }
+
     if let Some(client) = state.get_platform_client().await {
         let info = device
             .http_device_info
@@ -758,6 +781,15 @@ async fn run_mqtt_loop(
             .route(
                 "gv2mqtt/effect-speed/:id/command",
                 mqtt_effect_speed_command,
+            )
+            .await?;
+        router
+            .route("gv2mqtt/zone/:id/:zone/command", mqtt_zone_light_command)
+            .await?;
+        router
+            .route(
+                "gv2mqtt/ripple-speed/:id/command",
+                mqtt_ripple_speed_command,
             )
             .await?;
 

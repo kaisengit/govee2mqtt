@@ -89,10 +89,26 @@ A few things to be aware of:
   speed control, no "Effect Speed" entity will be created for it.
 * Changing the speed re-sends the effect to the device, so its animation
   restarts from the beginning.
-* Not all device models use the scene parameter format that this feature
-  understands. Strip-style lights and the two-engine H60B0 are covered;
-  panels and lamps such as the H6022 won't expose the entity even if
-  their scenes have a speed setting in the Govee app.
+* Not all device models use a scene parameter format that this feature
+  understands. Strip-style lights, the two-engine H60B0 and the H6022 are
+  covered; panels won't expose the entity even if their scenes have a
+  speed setting in the Govee app.
+* The H6022 has no speed options to extend: 0% and 100% are the ends of
+  the range that the Govee app offers for the effect.
+
+## Can I control the segments or the separate lights of a device without an API key?
+
+For a few models, yes; govee2mqtt then sends the same commands that the
+Govee app sends over bluetooth via the LAN API:
+
+* H7025: a `Segment 00X` light entity for each of its 15 bulbs.
+* H60B0: `Ripple Light`, `Side Light` and `Lower Light` entities, and a
+  `Ripple Flow Rate` number entity.
+
+The LAN API doesn't report the state of these, so the entities show what
+Home Assistant last asked for, rather than changes that you make in the
+Govee app. On the H60B0, switching on the Ripple Light switches off the
+Lower Light and vice versa, as it does in the Govee app.
 
 ## The device MAC addresses shown in the logs don't match the MACs on my network!?
 
