@@ -717,6 +717,9 @@ impl State {
             self.device_mut(&device.sku, &device.id)
                 .await
                 .set_active_scene(Some(scene));
+            // The LAN API has no notion of the scene, so nothing else
+            // will prompt us to report it and the speed of the new scene
+            self.notify_of_state_change(&device.id).await?;
             return Ok(());
         }
 
@@ -767,8 +770,29 @@ impl State {
         self.device_mut(&device.sku, &device.id)
             .await
             .set_active_scene_speed(Some(percent));
+        self.notify_of_state_change(&device.id).await?;
 
         Ok(())
+    }
+
+    /// Sends BLE-style packets to the device via the LAN API.
+    /// Each packet is padded and has its checksum applied.
+    pub async fn device_send_lan_packets(
+        &self,
+        device: &Device,
+        packets: Vec<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        let lan_dev = device
+            .lan_device
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("{device} is not available via the LAN API"))?;
+
+        let encoded: Vec<String> = packets
+            .into_iter()
+            .flat_map(|packet| Base64HexBytes::with_bytes(packet).base64())
+            .collect();
+        log::info!("Using LAN API to send {encoded:?} to {device}");
+        lan_dev.send_real(encoded).await
     }
 
     // Take care not to call this while you hold a mutable device
