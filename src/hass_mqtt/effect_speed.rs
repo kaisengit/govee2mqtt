@@ -9,6 +9,11 @@ use anyhow::Context;
 use async_trait::async_trait;
 use mosquitto_rs::router::{Params, Payload, State};
 
+/// Home Assistant shows a number entity as unknown when its state is this
+/// (the default `payload_reset`). It ignores an empty state, which would
+/// leave the previous value on display.
+const UNKNOWN_NUMBER: &str = "None";
+
 /// The "Effect Speed" number entity for lights that support scene
 /// speed control.  The value is a percentage: 50 is the active scene's
 /// default speed, and 0 and 100 go beyond its slowest and fastest
@@ -94,7 +99,7 @@ impl EntityInstance for EffectSpeedNumber {
 
         let Some(scene_name) = device.active_scene_name() else {
             // No active scene: report unknown
-            client.publish(state_topic, "").await?;
+            client.publish(state_topic, UNKNOWN_NUMBER).await?;
             return Ok(());
         };
         let scene_name = scene_name.to_string();
@@ -112,7 +117,7 @@ impl EntityInstance for EffectSpeedNumber {
         match percent {
             Some(percent) => client.publish(state_topic, percent.to_string()).await?,
             // The active scene doesn't support speed control
-            None => client.publish(state_topic, "").await?,
+            None => client.publish(state_topic, UNKNOWN_NUMBER).await?,
         }
 
         Ok(())
