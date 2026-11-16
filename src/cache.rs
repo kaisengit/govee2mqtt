@@ -13,14 +13,22 @@ use std::time::Duration;
 pub static CACHE: Lazy<ArcSwap<Cache>> =
     Lazy::new(|| open_cache().expect("failed to initialize cache").into());
 
-fn cache_file_name() -> PathBuf {
-    let cache_dir = std::env::var("GOVEE_CACHE_DIR")
+fn data_dir() -> PathBuf {
+    std::env::var("GOVEE_CACHE_DIR")
         .ok()
         .map(PathBuf::from)
         .or_else(dirs_next::cache_dir)
-        .expect("failed to resolve cache dir");
+        .expect("failed to resolve cache dir")
+}
 
-    cache_dir.join("govee2mqtt-cache.sqlite")
+fn cache_file_name() -> PathBuf {
+    data_dir().join("govee2mqtt-cache.sqlite")
+}
+
+/// Settings live next to the cache, but in their own file, so that
+/// purging the cache doesn't lose them
+pub fn settings_file_name() -> PathBuf {
+    data_dir().join("govee2mqtt-settings.json")
 }
 
 fn open_cache() -> anyhow::Result<Arc<Cache>> {

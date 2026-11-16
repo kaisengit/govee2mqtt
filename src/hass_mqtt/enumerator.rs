@@ -1,7 +1,7 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::button::ButtonConfig;
 use crate::hass_mqtt::climate::TargetTemperatureEntity;
-use crate::hass_mqtt::effect_speed::EffectSpeedNumber;
+use crate::hass_mqtt::effect_speed::{DefaultEffectSpeedNumber, EffectSpeedNumber};
 use crate::hass_mqtt::humidifier::Humidifier;
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::light::DeviceLight;
@@ -166,6 +166,7 @@ pub async fn enumerate_entities_for_device(
     if d.device_type() == DeviceType::Light {
         if let Some(speed) = EffectSpeedNumber::new(d, state).await? {
             entities.add(speed);
+            entities.add(DefaultEffectSpeedNumber::new(d, state));
         }
     }
 

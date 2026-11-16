@@ -3,7 +3,7 @@ use crate::hass_mqtt::instance::EntityInstance;
 use crate::hass_mqtt::number::NumberConfig;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, HassClient, IdParameter};
-use crate::service::state::StateHandle;
+use crate::service::state::{StateHandle, DEFAULT_SPEED_PERCENT};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
 use async_trait::async_trait;
@@ -137,4 +137,77 @@ pub async fn mqtt_effect_speed_command(
         .context("mqtt_effect_speed_command")?;
 
     Ok(())
+}
+
+/// The "Default Effect Speed" number entity: the effect speed that newly
+/// selected scenes start at, as a percentage on the same scale as
+/// [`EffectSpeedNumber`]. It is created alongside that entity.
+pub struct DefaultEffectSpeedNumber {
+    number: NumberConfig,
+    device_id: String,
+    state: StateHandle,
+}
+
+impl DefaultEffectSpeedNumber {
+    pub fn new(device: &ServiceDevice, state: &StateHandle) -> Self {
+        let id = topic_safe_id(device);
+
+        Self {
+            number: NumberConfig {
+                base: EntityConfig {
+                    availability_topic: availability_topic(),
+                    name: Some("Default Effect Speed".to_string()),
+                    device_class: None,
+                    origin: Origin::default(),
+                    device: Device::for_device(device),
+                    unique_id: format!("gv2mqtt-{id}-default-effect-speed"),
+                    entity_category: Some("config".to_string()),
+                    icon: Some("mdi:speedometer-slow".to_string()),
+                },
+                command_topic: format!("gv2mqtt/default-effect-speed/{id}/command"),
+                state_topic: Some(format!("gv2mqtt/default-effect-speed/{id}/state")),
+                min: Some(0.),
+                max: Some(100.),
+                step: 1.,
+                unit_of_measurement: Some("%"),
+            },
+            device_id: device.id.to_string(),
+            state: state.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl EntityInstance for DefaultEffectSpeedNumber {
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        self.number.publish(state, client).await
+    }
+
+    async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
+        let percent = self
+            .state
+            .default_effect_speed(&self.device_id)
+            .await
+            .unwrap_or(DEFAULT_SPEED_PERCENT);
+        self.number.notify_state(client, &percent.to_string()).await
+    }
+}
+
+/// HASS is changing the speed that newly selected scenes start at
+pub async fn mqtt_default_effect_speed_command(
+    Payload(value): Payload<f64>,
+    Params(IdParameter { id }): Params<IdParameter>,
+    State(state): State<StateHandle>,
+) -> anyhow::Result<()> {
+    let device = state.resolve_device_read_only(&id).await?;
+    log::info!("Default effect speed for {device}: {value}%");
+    if !(0.0..=100.0).contains(&value) {
+        anyhow::bail!("invalid speed {value} for {device}");
+    }
+
+    state
+        .set_default_effect_speed(&device.id, value.round() as u8)
+        .await
+        .context("mqtt_default_effect_speed_command")?;
+    state.notify_of_state_change(&device.id).await
 }

@@ -6,6 +6,7 @@ use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
 use crate::service::hass::{topic_safe_id, HassClient};
 use crate::service::iot::IotClient;
+use crate::service::settings::Settings;
 use crate::temperature::{TemperatureScale, TemperatureValue};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
@@ -34,6 +35,8 @@ pub struct State {
     hass_client: Mutex<Option<HassClient>>,
     hass_discovery_prefix: Mutex<String>,
     temperature_scale: Mutex<TemperatureScale>,
+    /// Loaded on first use
+    settings: Mutex<Option<Settings>>,
 }
 
 pub type StateHandle = Arc<State>;
@@ -44,6 +47,9 @@ const PART_OFF_SETTLE: Duration = Duration::from_millis(500);
 /// How long after a device was asked to power off we still consider
 /// an "off" for one of its parts to belong to that request
 const POWER_OFF_WINDOW: Duration = Duration::from_secs(10);
+/// The effect speed percentage that corresponds to a scene's own
+/// default speed; see `scene_param::value_for_percent`
+pub const DEFAULT_SPEED_PERCENT: u8 = 50;
 
 impl State {
     pub fn new() -> Self {
@@ -777,11 +783,39 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} to scene {scene}");
-            lan_dev.set_scene_by_name(scene).await?;
 
-            self.device_mut(&device.sku, &device.id)
+            // Start the scene at the speed chosen in Home Assistant, if
+            // that differs from its default speed and the scene has one
+            let mut speed = None;
+            if let Some(percent) = self
+                .default_effect_speed(&device.id)
                 .await
-                .set_active_scene(Some(scene));
+                .filter(|percent| *percent != DEFAULT_SPEED_PERCENT)
+            {
+                let effect = crate::undoc_api::find_scene_for_device(&device.sku, scene).await?;
+                if effect.is_some_and(|effect| effect.speed.is_some()) {
+                    speed = Some(percent);
+                }
+            }
+
+            match speed {
+                Some(percent) => {
+                    log::info!("Starting scene {scene} for {device} at {percent}% speed");
+                    lan_dev
+                        .set_scene_by_name_with_speed(
+                            scene,
+                            Some(crate::scene_param::SceneSpeed::Percent(percent)),
+                        )
+                        .await?;
+                }
+                None => lan_dev.set_scene_by_name(scene).await?,
+            }
+
+            {
+                let mut device = self.device_mut(&device.sku, &device.id).await;
+                device.set_active_scene(Some(scene));
+                device.set_active_scene_speed(speed);
+            }
             // The LAN API has no notion of the scene, so nothing else
             // will prompt us to report it and the speed of the new scene
             self.notify_of_state_change(&device.id).await?;
@@ -858,6 +892,31 @@ impl State {
             .collect();
         log::info!("Using LAN API to send {encoded:?} to {device}");
         lan_dev.send_real(encoded).await
+    }
+
+    /// The effect speed (0-100%) that newly selected scenes start at,
+    /// if one has been chosen for the device
+    pub async fn default_effect_speed(&self, device_id: &str) -> Option<u8> {
+        let mut settings = self.settings.lock().await;
+        settings
+            .get_or_insert_with(|| Settings::load(&crate::cache::settings_file_name()))
+            .default_effect_speed
+            .get(device_id)
+            .copied()
+    }
+
+    pub async fn set_default_effect_speed(
+        &self,
+        device_id: &str,
+        percent: u8,
+    ) -> anyhow::Result<()> {
+        let path = crate::cache::settings_file_name();
+        let mut settings = self.settings.lock().await;
+        let settings = settings.get_or_insert_with(|| Settings::load(&path));
+        settings
+            .default_effect_speed
+            .insert(device_id.to_string(), percent.min(100));
+        settings.save(&path)
     }
 
     /// Applies a Home Assistant light command to a segment of a device

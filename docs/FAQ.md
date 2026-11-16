@@ -79,6 +79,12 @@ while an effect is active to change its speed:
 * Values in between are interpolated, so any percentage works with any
   effect, whatever its number of speed options in the app.
 
+Newly selected effects start at their default speed, 50%. To have them
+start at another speed, set the "Default Effect Speed" entity of the
+light, found under its configuration entities. It uses the same scale
+as "Effect Speed", applies to effects selected via the LAN API, and is
+kept across restarts in `govee2mqtt-settings.json` next to the cache.
+
 A few things to be aware of:
 
 * The Govee Platform API has no way to set effect speed, so speed changes
