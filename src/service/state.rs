@@ -922,7 +922,7 @@ impl State {
     /// Applies a Home Assistant light command to a segment of a device
     /// via the LAN API
     pub async fn device_lan_segment_command(
-        &self,
+        self: &Arc<Self>,
         device: &Device,
         segment: u32,
         on: bool,
@@ -938,7 +938,40 @@ impl State {
             self.device_send_lan_packets(device, packets).await?;
         }
         self.segment_levels.lock().await.insert(key, level);
+        self.notify_of_state_change(&device.id).await
+    }
+
+    /// Makes the segments of a device that we control via the LAN API
+    /// uniform again, after the device as a whole has been given a new
+    /// color or brightness: they are set to full brightness relative to
+    /// the device, and if `color` is set, to that color.
+    pub async fn device_lan_reset_segments(
+        self: &Arc<Self>,
+        device: &Device,
+        count: u32,
+        color: Option<crate::lan_api::DeviceColor>,
+    ) -> anyhow::Result<()> {
+        self.device_send_lan_packets(device, crate::lan_parts::reset_segments(count, color))
+            .await?;
+
+        let mut levels = self.segment_levels.lock().await;
+        for segment in 0..count {
+            let key = (device.id.clone(), segment);
+            // Keep the color that we know a segment to have when the
+            // device was only given a new brightness
+            let color = color.or(levels.get(&key).and_then(|level| level.color));
+            levels.insert(key, SegmentLevel::reset(color));
+        }
         Ok(())
+    }
+
+    /// What we last set a segment of a device to, if we know
+    pub async fn lan_segment_level(&self, device_id: &str, segment: u32) -> Option<SegmentLevel> {
+        self.segment_levels
+            .lock()
+            .await
+            .get(&(device_id.to_string(), segment))
+            .copied()
     }
 
     // Take care not to call this while you hold a mutable device

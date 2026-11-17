@@ -57,6 +57,9 @@ pub struct DeviceLight {
     light: LightConfig,
     device_id: String,
     state: StateHandle,
+    /// Set for a segment that we control via the LAN API, whose state
+    /// we report ourselves
+    lan_segment: Option<u32>,
 }
 
 #[async_trait]
@@ -66,6 +69,9 @@ impl EntityInstance for DeviceLight {
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
+        if let Some(segment) = self.lan_segment {
+            return self.notify_lan_segment_state(client, segment).await;
+        }
         if self.light.optimistic {
             return Ok(());
         }
@@ -125,6 +131,46 @@ impl EntityInstance for DeviceLight {
 }
 
 impl DeviceLight {
+    /// The device reports neither the color nor the brightness of a
+    /// segment, so we report what we last set it to
+    async fn notify_lan_segment_state(
+        &self,
+        client: &HassClient,
+        segment: u32,
+    ) -> anyhow::Result<()> {
+        let device = self
+            .state
+            .device_by_id(&self.device_id)
+            .await
+            .expect("device to exist");
+        let level = self.state.lan_segment_level(&self.device_id, segment).await;
+
+        let light_state = if device.device_state().is_some_and(|s| !s.on) {
+            json!({"state": "OFF"})
+        } else if device.active_scene_name().is_some() {
+            // The scene sets the segments in ways that we can't know
+            json!({"state": null})
+        } else {
+            match level {
+                None => json!({"state": null}),
+                Some(level) if level.off => json!({"state": "OFF"}),
+                Some(level) => match level.color {
+                    Some(color) => json!({
+                        "state": "ON",
+                        "color_mode": "rgb",
+                        "color": {"r": color.r, "g": color.g, "b": color.b},
+                        "brightness": level.brightness,
+                    }),
+                    None => json!({"state": "ON", "brightness": level.brightness}),
+                },
+            }
+        };
+
+        client
+            .publish_obj(&self.light.state_topic, &light_state)
+            .await
+    }
+
     pub async fn for_device(
         device: &ServiceDevice,
         state: &StateHandle,
@@ -198,6 +244,13 @@ impl DeviceLight {
                 .map(|info| info.supports_brightness())
                 .unwrap_or(false);
 
+        let lan_segment = match (segment, &device.lan_device, &device.http_device_info) {
+            (Some(n), Some(_), None) if crate::lan_parts::segment_count(&device.sku).is_some() => {
+                Some(n)
+            }
+            _ => None,
+        };
+
         let name = match segment {
             Some(n) => Some(format!("Segment {:03}", n + 1)),
             None if device_type == DeviceType::Humidifier => Some("Night Light".to_string()),
@@ -227,11 +280,12 @@ impl DeviceLight {
                 payload_available: "online".to_string(),
                 max_mireds,
                 min_mireds,
-                optimistic: segment.is_some(),
+                optimistic: segment.is_some() && lan_segment.is_none(),
                 icon,
             },
             device_id: device.id.to_string(),
             state: state.clone(),
+            lan_segment,
         })
     }
 }

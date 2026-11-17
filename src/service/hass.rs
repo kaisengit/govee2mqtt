@@ -397,6 +397,34 @@ async fn mqtt_light_command(
     let device = state.resolve_device_for_control(&id).await?;
     log::info!("Command for {device}: {payload}");
 
+    // Giving the whole device a color or brightness applies to all of
+    // its segments, so undo any that were set individually
+    let lan_segments = match (&device.lan_device, &device.http_device_info) {
+        (Some(_), None) => crate::lan_parts::segment_count(&device.sku),
+        _ => None,
+    };
+    if let Some(count) = lan_segments {
+        let sets_color = command.color.is_some() || command.color_temp.is_some();
+        if command.state != "OFF"
+            && command.effect.is_none()
+            && (sets_color || command.brightness.is_some())
+        {
+            if sets_color {
+                // The color ends any scene; clear it now, so that the
+                // state that we report while applying the color doesn't
+                // show the segments as being run by the scene
+                state
+                    .device_mut(&device.sku, &device.id)
+                    .await
+                    .set_active_scene(None);
+            }
+            state
+                .device_lan_reset_segments(&device, count, command.color)
+                .await
+                .context("mqtt_light_command: state.device_lan_reset_segments")?;
+        }
+    }
+
     let is_light = device.device_type() == DeviceType::Light;
 
     if command.state == "OFF" {

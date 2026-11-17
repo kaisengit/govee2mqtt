@@ -19,32 +19,71 @@ pub fn segment_count(sku: &str) -> Option<u32> {
     }
 }
 
-fn segment_mask(segment: u32) -> [u8; 2] {
-    (1u16 << segment).to_le_bytes()
+fn segment_mask(segment: u32) -> u16 {
+    1u16 << segment
 }
 
-pub fn segment_color(segment: u32, color: DeviceColor) -> Vec<u8> {
-    let [lo, hi] = segment_mask(segment);
+/// The mask that addresses every segment of a device that has `count`
+pub fn all_segments_mask(count: u32) -> u16 {
+    ((1u32 << count) - 1) as u16
+}
+
+pub fn segments_color(mask: u16, color: DeviceColor) -> Vec<u8> {
+    let [lo, hi] = mask.to_le_bytes();
     vec![
         0x33, 0x05, 0x15, 0x01, color.r, color.g, color.b, 0, 0, 0, 0, 0, lo, hi,
     ]
 }
 
-pub fn segment_brightness(segment: u32, percent: u8) -> Vec<u8> {
-    let [lo, hi] = segment_mask(segment);
+pub fn segments_brightness(mask: u16, percent: u8) -> Vec<u8> {
+    let [lo, hi] = mask.to_le_bytes();
     vec![0x33, 0x05, 0x15, 0x02, percent.min(100), lo, hi]
+}
+
+pub fn segment_color(segment: u32, color: DeviceColor) -> Vec<u8> {
+    segments_color(segment_mask(segment), color)
+}
+
+pub fn segment_brightness(segment: u32, percent: u8) -> Vec<u8> {
+    segments_brightness(segment_mask(segment), percent)
 }
 
 /// The device has no way to switch a single segment off;
 /// this is as dark as a segment gets
 const MIN_SEGMENT_BRIGHTNESS: u8 = 1;
 
-/// What we last asked of the brightness of a segment, so that
-/// switching it on again restores the brightness that it had
+/// What we last set a segment to. The brightness is that of the segment
+/// relative to the device as a whole; when the segment is off, it is the
+/// brightness to restore when it is switched on again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentLevel {
     pub brightness: u8,
     pub off: bool,
+    pub color: Option<DeviceColor>,
+}
+
+impl SegmentLevel {
+    /// The level of every segment after the device as a whole has been
+    /// given a new color or brightness; see `reset_segments`
+    pub fn reset(color: Option<DeviceColor>) -> Self {
+        Self {
+            brightness: 100,
+            off: false,
+            color,
+        }
+    }
+}
+
+/// The packets that undo any per-segment brightness, and if `color` is
+/// set, give every segment that color, so that the device is uniform
+pub fn reset_segments(count: u32, color: Option<DeviceColor>) -> Vec<Vec<u8>> {
+    let mask = all_segments_mask(count);
+    let mut packets = vec![];
+    if let Some(color) = color {
+        packets.push(segments_color(mask, color));
+    }
+    packets.push(segments_brightness(mask, 100));
+    packets
 }
 
 /// Computes the packets for a Home Assistant light command for a segment.
@@ -57,6 +96,7 @@ pub fn segment_command(
     brightness: Option<u8>,
 ) -> (Vec<Vec<u8>>, SegmentLevel) {
     let remembered = previous.map(|level| level.brightness).unwrap_or(100);
+    let color_now = color.or(previous.and_then(|level| level.color));
 
     if !on {
         return (
@@ -64,6 +104,7 @@ pub fn segment_command(
             SegmentLevel {
                 brightness: remembered,
                 off: true,
+                color: color_now,
             },
         );
     }
@@ -71,9 +112,9 @@ pub fn segment_command(
     let brightness = match (brightness, previous) {
         (Some(brightness), _) => Some(brightness.max(MIN_SEGMENT_BRIGHTNESS)),
         (None, Some(level)) if level.off => Some(level.brightness),
-        // Switched on without knowing what we did to the segment
-        // before, eg: because we have been restarted since
-        (None, None) if color.is_none() => Some(100),
+        // We don't know what the segment was set to before, eg: because
+        // we have been restarted since, so set a brightness that we know
+        (None, None) => Some(100),
         _ => None,
     };
 
@@ -90,6 +131,7 @@ pub fn segment_command(
         SegmentLevel {
             brightness: brightness.unwrap_or(remembered),
             off: false,
+            color: color_now,
         },
     )
 }
@@ -271,16 +313,30 @@ mod tests {
             level,
             SegmentLevel {
                 brightness: 40,
-                off: false
+                off: false,
+                color: Some(COLOR),
             }
         );
 
-        // With no record of the segment, switching it on makes it bright,
-        // but a color alone leaves its brightness alone
+        // With no record of the segment, we set a brightness that we know
         let (packets, _) = segment_command(2, None, true, None, None);
         assert_eq!(hexes(packets), ["33051502640400"]);
         let (packets, _) = segment_command(2, None, true, Some(COLOR), None);
-        assert_eq!(hexes(packets), ["3305150101020300000000000400"]);
+        assert_eq!(
+            hexes(packets),
+            ["3305150101020300000000000400", "33051502640400"]
+        );
+    }
+
+    #[test]
+    fn reset_segments_addresses_all_of_them() {
+        let hexes = |packets: Vec<Vec<u8>>| packets.into_iter().map(hex).collect::<Vec<_>>();
+
+        assert_eq!(
+            hexes(reset_segments(15, Some(COLOR))),
+            ["330515010102030000000000ff7f", "3305150264ff7f"]
+        );
+        assert_eq!(hexes(reset_segments(15, None)), ["3305150264ff7f"]);
     }
 
     #[test]
