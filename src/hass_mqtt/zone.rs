@@ -22,14 +22,17 @@ fn zone_state_topic(device: &ServiceDevice, zone: &str) -> String {
 /// A light entity for one of the light sources of a lamp that has
 /// several of them; see [`crate::lan_parts`].
 ///
-/// The LAN API doesn't report the state of the zones, so the entity is
-/// optimistic: Home Assistant shows what it last asked for.
+/// The LAN API doesn't report the state of the zones, so we report what
+/// we last set them to, and "off" while the device as a whole is off.
 pub struct ZoneLight {
     light: LightConfig,
+    device_id: String,
+    state: StateHandle,
+    zone: &'static LightZone,
 }
 
 impl ZoneLight {
-    pub fn new(device: &ServiceDevice, zone: &LightZone) -> Self {
+    pub fn new(device: &ServiceDevice, state: &StateHandle, zone: &'static LightZone) -> Self {
         let id = topic_safe_id(device);
 
         let (color_mode, min_mireds, max_mireds) = match zone.kind {
@@ -61,7 +64,7 @@ impl ZoneLight {
                 schema: "json".to_string(),
                 command_topic: format!("gv2mqtt/zone/{id}/{zone}/command", zone = zone.id),
                 state_topic: zone_state_topic(device, zone.id),
-                optimistic: true,
+                optimistic: false,
                 supported_color_modes: vec![color_mode.to_string()],
                 brightness: true,
                 brightness_scale: 100,
@@ -72,6 +75,9 @@ impl ZoneLight {
                 max_mireds,
                 payload_available: "online".to_string(),
             },
+            device_id: device.id.to_string(),
+            state: state.clone(),
+            zone,
         }
     }
 }
@@ -82,8 +88,45 @@ impl EntityInstance for ZoneLight {
         self.light.publish(state, client).await
     }
 
-    async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
-        Ok(())
+    async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
+        let device = self
+            .state
+            .device_by_id(&self.device_id)
+            .await
+            .expect("device to exist");
+        let zone = self
+            .state
+            .lan_zone_state(&self.device_id, self.zone.id)
+            .await;
+
+        let light_state = if device.device_state().is_some_and(|s| !s.on) {
+            json!({"state": "OFF"})
+        } else {
+            match zone {
+                // eg: we have been restarted since it was last set
+                None => json!({"state": null}),
+                Some(zone) if !zone.on => json!({"state": "OFF"}),
+                Some(zone) => {
+                    let mut light_state = json!({"state": "ON"});
+                    if let Some(brightness) = zone.brightness {
+                        light_state["brightness"] = json!(brightness);
+                    }
+                    if let Some(color) = zone.color {
+                        light_state["color_mode"] = json!("rgb");
+                        light_state["color"] = json!({"r": color.r, "g": color.g, "b": color.b});
+                    }
+                    if let Some(color_temp) = zone.color_temp {
+                        light_state["color_mode"] = json!("color_temp");
+                        light_state["color_temp"] = json!(color_temp);
+                    }
+                    light_state
+                }
+            }
+        };
+
+        client
+            .publish_obj(&self.light.state_topic, &light_state)
+            .await
     }
 }
 
@@ -118,9 +161,13 @@ pub async fn mqtt_zone_light_command(
             .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
         log::info!("Command for {device} {}: {payload}", zone.name);
 
-        return state
+        state
             .device_send_lan_packets(&device, vec![zone.power(false)])
+            .await?;
+        state
+            .update_lan_zone_state(&device.id, zone.id, |zone| zone.on = false)
             .await;
+        return state.notify_of_state_change(&device.id).await;
     }
 
     let device = state.resolve_device_for_control(&id).await?;
@@ -145,15 +192,25 @@ pub async fn mqtt_zone_light_command(
     }
     state.device_send_lan_packets(&device, packets).await?;
 
+    let has_color = zone.color(DeviceColor { r: 0, g: 0, b: 0 }).is_some();
+    state
+        .update_lan_zone_state(&device.id, zone.id, |zone| {
+            zone.on = true;
+            if has_color {
+                zone.color = command.color.or(zone.color);
+            } else {
+                zone.color_temp = command.color_temp.or(zone.color_temp);
+            }
+            zone.brightness = command.brightness.or(zone.brightness);
+        })
+        .await;
     if let Some(excluded) = zone.excludes {
-        if let Some(client) = state.get_hass_client().await {
-            client
-                .publish_obj(zone_state_topic(&device, excluded), json!({"state": "OFF"}))
-                .await?;
-        }
+        state
+            .update_lan_zone_state(&device.id, excluded, |zone| zone.on = false)
+            .await;
     }
 
-    Ok(())
+    state.notify_of_state_change(&device.id).await
 }
 
 /// The speed of the animation of the ripple zone of a lamp.

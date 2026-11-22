@@ -405,10 +405,17 @@ async fn mqtt_light_command(
     };
     if let Some(count) = lan_segments {
         let sets_color = command.color.is_some() || command.color_temp.is_some();
-        if command.state != "OFF"
-            && command.effect.is_none()
-            && (sets_color || command.brightness.is_some())
-        {
+        // A brightness alone leaves a running scene as it is. The packet
+        // that resets the segments would end the scene, so send it only
+        // when no scene is running and there is something to undo.
+        let resets = if sets_color {
+            true
+        } else {
+            command.brightness.is_some()
+                && device.active_scene_name().is_none()
+                && state.lan_segments_dimmed(&device.id, count).await
+        };
+        if command.state != "OFF" && command.effect.is_none() && resets {
             if sets_color {
                 // The color ends any scene; clear it now, so that the
                 // state that we report while applying the color doesn't

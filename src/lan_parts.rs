@@ -189,6 +189,17 @@ const H60B0_ZONES: &[LightZone] = &[
     },
 ];
 
+/// What we last asked of a zone. The device doesn't report it, so
+/// anything that we haven't set ourselves is unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZoneState {
+    pub on: bool,
+    pub color: Option<DeviceColor>,
+    /// In mireds, as Home Assistant sent it
+    pub color_temp: Option<u32>,
+    pub brightness: Option<u8>,
+}
+
 pub fn zones(sku: &str) -> &'static [LightZone] {
     match sku {
         "H60B0" => H60B0_ZONES,

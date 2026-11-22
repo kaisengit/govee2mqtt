@@ -234,7 +234,7 @@ pub async fn enumerate_entities_for_device(
 
     if d.lan_device.is_some() {
         for zone in lan_parts::zones(&d.sku) {
-            entities.add(ZoneLight::new(d, zone));
+            entities.add(ZoneLight::new(d, state, zone));
         }
         if lan_parts::ripple_zone(&d.sku).is_some() {
             entities.add(RippleSpeedNumber::new(d));

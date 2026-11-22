@@ -1,6 +1,6 @@
 use crate::ble::{Base64HexBytes, SetHumidifierMode, SetHumidifierNightlightParams};
 use crate::lan_api::{Client as LanClient, DeviceStatus as LanDeviceStatus, LanDevice};
-use crate::lan_parts::SegmentLevel;
+use crate::lan_parts::{SegmentLevel, ZoneState};
 use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient};
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
@@ -28,6 +28,8 @@ pub struct State {
     power_off_requested_by_id: Mutex<HashMap<String, Instant>>,
     /// What we last asked of each segment that we control via the LAN API
     segment_levels: Mutex<HashMap<(String, u32), SegmentLevel>>,
+    /// What we last asked of each zone that we control via the LAN API
+    zone_states: Mutex<HashMap<(String, String), ZoneState>>,
     lan_client: Mutex<Option<LanClient>>,
     platform_client: Mutex<Option<GoveeApiClient>>,
     undoc_client: Mutex<Option<GoveeUndocumentedApi>>,
@@ -974,6 +976,41 @@ impl State {
             .copied()
     }
 
+    /// Whether we know any segment of the device to be dimmed or off
+    /// relative to the device as a whole
+    pub async fn lan_segments_dimmed(&self, device_id: &str, count: u32) -> bool {
+        let levels = self.segment_levels.lock().await;
+        (0..count).any(|segment| {
+            levels
+                .get(&(device_id.to_string(), segment))
+                .is_some_and(|level| level.off || level.brightness != 100)
+        })
+    }
+
+    /// What we last set a zone of a device to, if we know
+    pub async fn lan_zone_state(&self, device_id: &str, zone: &str) -> Option<ZoneState> {
+        self.zone_states
+            .lock()
+            .await
+            .get(&(device_id.to_string(), zone.to_string()))
+            .copied()
+    }
+
+    /// Records what we have just asked of a zone of a device
+    pub async fn update_lan_zone_state<F: FnOnce(&mut ZoneState)>(
+        &self,
+        device_id: &str,
+        zone: &str,
+        apply: F,
+    ) {
+        let mut states = self.zone_states.lock().await;
+        apply(
+            states
+                .entry((device_id.to_string(), zone.to_string()))
+                .or_default(),
+        );
+    }
+
     // Take care not to call this while you hold a mutable device
     // reference, as that will deadlock!
     pub async fn notify_of_state_change(self: &Arc<Self>, device_id: &str) -> anyhow::Result<()> {
@@ -1049,6 +1086,60 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn segments_dimmed_only_when_known_to_be() {
+        let state = state_with_device().await;
+        assert!(!state.lan_segments_dimmed(ID, 15).await);
+
+        let level = |brightness, off| SegmentLevel {
+            brightness,
+            off,
+            color: None,
+        };
+        let set = |segment, level| {
+            let state = state.clone();
+            async move {
+                state
+                    .segment_levels
+                    .lock()
+                    .await
+                    .insert((ID.to_string(), segment), level);
+            }
+        };
+
+        set(3, level(100, false)).await;
+        assert!(!state.lan_segments_dimmed(ID, 15).await);
+        set(3, level(40, false)).await;
+        assert!(state.lan_segments_dimmed(ID, 15).await);
+        set(3, level(100, true)).await;
+        assert!(state.lan_segments_dimmed(ID, 15).await);
+    }
+
+    #[tokio::test]
+    async fn zone_state_is_unknown_until_set() {
+        let state = state_with_device().await;
+        assert_eq!(state.lan_zone_state(ID, "ripple").await, None);
+
+        state
+            .update_lan_zone_state(ID, "ripple", |zone| {
+                zone.on = true;
+                zone.brightness = Some(40);
+            })
+            .await;
+        state
+            .update_lan_zone_state(ID, "ripple", |zone| zone.on = false)
+            .await;
+        assert_eq!(
+            state.lan_zone_state(ID, "ripple").await,
+            Some(ZoneState {
+                on: false,
+                brightness: Some(40),
+                ..Default::default()
+            })
+        );
+        assert_eq!(state.lan_zone_state(ID, "lower").await, None);
     }
 
     /// A control request must not have to wait for a transition to finish:
