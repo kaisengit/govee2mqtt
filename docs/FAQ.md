@@ -121,9 +121,10 @@ Switching a segment off in Home Assistant sets that, and switching it on
 again restores the brightness that it had.
 
 The brightness of a segment is relative to that of the device as a
-whole. Giving the whole device a color or brightness applies to all of
-its segments: they are set back to full relative brightness, and to the
-new color. The segment entities show what govee2mqtt last set them to,
+whole, so a segment that was dimmed stays dimmer than the others when
+the brightness of the device changes. Giving the whole device a color
+applies to all of its segments: they are set to that color, and back to
+full relative brightness. The segment entities show what govee2mqtt last set them to,
 "off" while the device is off, and "unknown" while a scene is running or
 after govee2mqtt has been restarted.
 
@@ -131,6 +132,11 @@ Switching off a segment or one of the lights of the H60B0 is ignored
 while the device as a whole is off or is being switched off. Otherwise,
 turning off all the lights of a room would leave them off the next time
 that the device is switched on.
+
+Likewise, switching one of them on without a color or brightness is
+ignored when it arrives together with a command for the device itself,
+as it does when the lights of a room are switched on or toggled as a
+group: the device then comes back as it was.
 
 ## The device MAC addresses shown in the logs don't match the MACs on my network!?
 

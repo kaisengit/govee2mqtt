@@ -26,6 +26,8 @@ pub struct State {
     control_generation_by_id: Mutex<HashMap<String, u64>>,
     /// When each device was last asked to power off as a whole
     power_off_requested_by_id: Mutex<HashMap<String, Instant>>,
+    /// When each device last received a command for it as a whole
+    device_command_by_id: Mutex<HashMap<String, Instant>>,
     /// What we last asked of each segment that we control via the LAN API
     segment_levels: Mutex<HashMap<(String, u32), SegmentLevel>>,
     /// What we last asked of each zone that we control via the LAN API
@@ -49,6 +51,9 @@ const PART_OFF_SETTLE: Duration = Duration::from_millis(500);
 /// How long after a device was asked to power off we still consider
 /// an "off" for one of its parts to belong to that request
 const POWER_OFF_WINDOW: Duration = Duration::from_secs(10);
+/// How long after a command for a device we still consider an "on" for
+/// one of its parts to have been sent together with it
+const PART_ON_WINDOW: Duration = Duration::from_secs(2);
 /// The effect speed percentage that corresponds to a scene's own
 /// default speed; see `scene_param::value_for_percent`
 pub const DEFAULT_SPEED_PERCENT: u8 = 50;
@@ -148,6 +153,42 @@ impl State {
                 .await
                 .insert(device.id, Instant::now());
         }
+    }
+
+    /// Records that a command for the device as a whole has arrived.
+    /// Call this as soon as the command is known, before waiting for the
+    /// device; see `part_on_belongs_to_device_command`.
+    pub async fn note_device_command(&self, label: &str) {
+        if let Some(device) = self.resolve_device(label).await {
+            self.device_command_by_id
+                .lock()
+                .await
+                .insert(device.id, Instant::now());
+        }
+    }
+
+    /// Whether an "on" for a part of a device, such as a segment or a
+    /// zone, that doesn't say what to set it to was sent together with a
+    /// command for the device itself, in which case the part must be
+    /// left as it is.
+    ///
+    /// When Home Assistant switches on or toggles a group of lights, it
+    /// sends that to the device and to each of its parts, in no
+    /// particular order. The parts come back as they were when the device
+    /// powers on, whereas acting on their "on" could power the device on
+    /// when it was just switched off, or make the outcome depend on the
+    /// order for parts that exclude one another.
+    pub async fn part_on_belongs_to_device_command(&self, label: &str) -> bool {
+        // Allow for the command for the device to arrive after this one
+        sleep(PART_OFF_SETTLE).await;
+        let Some(device) = self.resolve_device(label).await else {
+            return false;
+        };
+        self.device_command_by_id
+            .lock()
+            .await
+            .get(&device.id)
+            .is_some_and(|at| at.elapsed() < PART_ON_WINDOW)
     }
 
     /// Resolve a device in order to switch off one of its parts, such as
@@ -976,17 +1017,6 @@ impl State {
             .copied()
     }
 
-    /// Whether we know any segment of the device to be dimmed or off
-    /// relative to the device as a whole
-    pub async fn lan_segments_dimmed(&self, device_id: &str, count: u32) -> bool {
-        let levels = self.segment_levels.lock().await;
-        (0..count).any(|segment| {
-            levels
-                .get(&(device_id.to_string(), segment))
-                .is_some_and(|level| level.off || level.brightness != 100)
-        })
-    }
-
     /// What we last set a zone of a device to, if we know
     pub async fn lan_zone_state(&self, device_id: &str, zone: &str) -> Option<ZoneState> {
         self.zone_states
@@ -1089,32 +1119,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn segments_dimmed_only_when_known_to_be() {
+    async fn part_on_is_skipped_right_after_a_device_command() {
         let state = state_with_device().await;
-        assert!(!state.lan_segments_dimmed(ID, 15).await);
+        assert!(!state.part_on_belongs_to_device_command(ID).await);
 
-        let level = |brightness, off| SegmentLevel {
-            brightness,
-            off,
-            color: None,
-        };
-        let set = |segment, level| {
-            let state = state.clone();
-            async move {
-                state
-                    .segment_levels
-                    .lock()
-                    .await
-                    .insert((ID.to_string(), segment), level);
-            }
-        };
+        state.note_device_command(ID).await;
+        assert!(state.part_on_belongs_to_device_command(ID).await);
 
-        set(3, level(100, false)).await;
-        assert!(!state.lan_segments_dimmed(ID, 15).await);
-        set(3, level(40, false)).await;
-        assert!(state.lan_segments_dimmed(ID, 15).await);
-        set(3, level(100, true)).await;
-        assert!(state.lan_segments_dimmed(ID, 15).await);
+        sleep(PART_ON_WINDOW).await;
+        assert!(!state.part_on_belongs_to_device_command(ID).await);
     }
 
     #[tokio::test]

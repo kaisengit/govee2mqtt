@@ -170,6 +170,15 @@ pub async fn mqtt_zone_light_command(
         return state.notify_of_state_change(&device.id).await;
     }
 
+    // Switching on without saying how is what a group of lights gets
+    // when it is switched on or toggled as a whole
+    let plain_on =
+        command.color.is_none() && command.color_temp.is_none() && command.brightness.is_none();
+    if plain_on && state.part_on_belongs_to_device_command(&id).await {
+        log::info!("Ignoring ON for zone {zone} of {id}: the device was just commanded");
+        return Ok(());
+    }
+
     let device = state.resolve_device_for_control(&id).await?;
     let zone = lan_parts::zone(&device.sku, &zone)
         .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
