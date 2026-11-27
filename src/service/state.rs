@@ -32,6 +32,10 @@ pub struct State {
     segment_levels: Mutex<HashMap<(String, u32), SegmentLevel>>,
     /// What we last asked of each zone that we control via the LAN API
     zone_states: Mutex<HashMap<(String, String), ZoneState>>,
+    /// Whether we last switched the blending of segment colors on
+    gradient_by_id: Mutex<HashMap<String, bool>>,
+    /// The colors that each device was last painted with
+    painted_colors_by_id: Mutex<HashMap<String, String>>,
     lan_client: Mutex<Option<LanClient>>,
     platform_client: Mutex<Option<GoveeApiClient>>,
     undoc_client: Mutex<Option<GoveeUndocumentedApi>>,
@@ -971,12 +975,13 @@ impl State {
         on: bool,
         color: Option<crate::lan_api::DeviceColor>,
         brightness: Option<u8>,
+        kelvin: Option<u32>,
     ) -> anyhow::Result<()> {
         let key = (device.id.clone(), segment);
         let previous = self.segment_levels.lock().await.get(&key).copied();
 
         let (packets, level) =
-            crate::lan_parts::segment_command(segment, previous, on, color, brightness);
+            crate::lan_parts::segment_command(segment, previous, on, color, brightness, kelvin);
         if !packets.is_empty() {
             self.device_send_lan_packets(device, packets).await?;
         }
@@ -988,11 +993,14 @@ impl State {
     /// uniform again, after the device as a whole has been given a new
     /// color or brightness: they are set to full brightness relative to
     /// the device, and if `color` is set, to that color.
+    /// `kelvin` is the color temperature that the device was given
+    /// instead of a color, which the segments then have as well.
     pub async fn device_lan_reset_segments(
         self: &Arc<Self>,
         device: &Device,
         count: u32,
         color: Option<crate::lan_api::DeviceColor>,
+        kelvin: Option<u32>,
     ) -> anyhow::Result<()> {
         self.device_send_lan_packets(device, crate::lan_parts::reset_segments(count, color))
             .await?;
@@ -1002,8 +1010,11 @@ impl State {
             let key = (device.id.clone(), segment);
             // Keep the color that we know a segment to have when the
             // device was only given a new brightness
-            let color = color.or(levels.get(&key).and_then(|level| level.color));
-            levels.insert(key, SegmentLevel::reset(color));
+            let previous = levels.get(&key).copied();
+            let mut level = SegmentLevel::reset(previous.and_then(|level| level.color));
+            level.kelvin = previous.and_then(|level| level.kelvin);
+            level.set_color(color, kelvin);
+            levels.insert(key, level);
         }
         drop(levels);
 
@@ -1014,23 +1025,31 @@ impl State {
                 continue;
             }
             if let Some(state) = zones.get_mut(&(device.id.clone(), zone.id.to_string())) {
-                state.color = color.or(state.color);
+                if let Some(kelvin) = kelvin {
+                    state.color_temp = Some(crate::service::hass::kelvin_to_mired(kelvin));
+                    state.color = None;
+                } else if color.is_some() {
+                    state.color = color;
+                    state.color_temp = None;
+                }
                 state.brightness = Some(100);
             }
         }
         Ok(())
     }
 
-    /// Records that the segments in `mask` have been given a color or
-    /// brightness other than through `device_lan_segment_command`
+    /// Records that the segments in `mask` have been given a color,
+    /// color temperature or brightness other than through
+    /// `device_lan_segment_command`
     pub async fn note_lan_segments_set(
         &self,
         device_id: &str,
         mask: u32,
         color: Option<crate::lan_api::DeviceColor>,
+        kelvin: Option<u32>,
         brightness: Option<u8>,
     ) {
-        if color.is_none() && brightness.is_none() {
+        if color.is_none() && kelvin.is_none() && brightness.is_none() {
             return;
         }
         let mut levels = self.segment_levels.lock().await;
@@ -1038,12 +1057,50 @@ impl State {
             let level = levels
                 .entry((device_id.to_string(), segment))
                 .or_insert(SegmentLevel::reset(None));
-            level.color = color.or(level.color);
+            level.set_color(color, kelvin);
             if let Some(brightness) = brightness {
                 level.brightness = brightness.max(1);
                 level.off = false;
             }
         }
+    }
+
+    /// Forgets what we set the segments of a device to, because
+    /// something else now decides what they show
+    pub async fn forget_lan_segments(&self, device_id: &str) {
+        self.segment_levels
+            .lock()
+            .await
+            .retain(|(id, _), _| id != device_id);
+    }
+
+    /// Whether we last switched the blending of segment colors on, if
+    /// we have switched it at all
+    pub async fn lan_gradient(&self, device_id: &str) -> Option<bool> {
+        self.gradient_by_id.lock().await.get(device_id).copied()
+    }
+
+    pub async fn set_lan_gradient(&self, device_id: &str, on: bool) {
+        self.gradient_by_id
+            .lock()
+            .await
+            .insert(device_id.to_string(), on);
+    }
+
+    /// The colors that the device was last painted with, as they were given
+    pub async fn lan_painted_colors(&self, device_id: &str) -> Option<String> {
+        self.painted_colors_by_id
+            .lock()
+            .await
+            .get(device_id)
+            .cloned()
+    }
+
+    pub async fn set_lan_painted_colors(&self, device_id: &str, colors: &str) {
+        self.painted_colors_by_id
+            .lock()
+            .await
+            .insert(device_id.to_string(), colors.to_string());
     }
 
     /// What we last set a segment of a device to, if we know

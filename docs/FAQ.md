@@ -111,6 +111,10 @@ Govee app sends over bluetooth via the LAN API:
 * H16B0: a light entity for each of its 17 sections (`Bar 1`-`8`,
   `Upper Ring 1`-`4`, `Lower Ring 1`-`5`), and `Bar`, `Upper Ring` and
   `Lower Ring` entities that switch those parts and set them as a whole.
+  A `Gradient` switch blends the colors of neighbouring sections into
+  one another, and `Vibrant Colors` takes a list of colors such as
+  `#ff0000, #ffff00, #0000ff` and paints the whole lamp with a blend of
+  them, as the "Vibrant" mode of the Govee app does.
 * H60B0: `Ripple Light`, `Side Light` and `Lower Light` entities, and a
   `Ripple Flow Rate` number entity.
 

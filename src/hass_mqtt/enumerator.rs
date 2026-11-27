@@ -6,6 +6,7 @@ use crate::hass_mqtt::humidifier::Humidifier;
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::light::DeviceLight;
 use crate::hass_mqtt::number::WorkModeNumber;
+use crate::hass_mqtt::paint::{GradientSwitch, VibrantText};
 use crate::hass_mqtt::scene::SceneConfig;
 use crate::hass_mqtt::select::{SceneModeSelect, WorkModeSelect};
 use crate::hass_mqtt::sensor::{CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic};
@@ -238,6 +239,12 @@ pub async fn enumerate_entities_for_device(
         }
         if lan_parts::ripple_zone(&d.sku).is_some() {
             entities.add(RippleSpeedNumber::new(d));
+        }
+        if lan_parts::has_gradient_toggle(&d.sku) {
+            entities.add(GradientSwitch::new(d, state));
+        }
+        if lan_parts::paint_positions(&d.sku).is_some() {
+            entities.add(VibrantText::new(d, state));
         }
     }
     Ok(())

@@ -63,6 +63,233 @@ pub fn segment_brightness(segment: u32, percent: u8) -> Vec<u8> {
     segments_brightness(segment_mask(segment), percent)
 }
 
+/// The color that Govee's apps send along with a color temperature, for
+/// every 100K from 1000K to 10000K; from `protocol_commands.py` of
+/// <https://github.com/teh-hippo/ha-govee-led-ble>
+const KELVIN_COLORS: [[u8; 3]; 91] = [
+    [0xff, 0x33, 0x00],
+    [0xff, 0x45, 0x00],
+    [0xff, 0x52, 0x00],
+    [0xff, 0x5d, 0x00],
+    [0xff, 0x66, 0x00],
+    [0xff, 0x6f, 0x00],
+    [0xff, 0x76, 0x00],
+    [0xff, 0x7c, 0x00],
+    [0xff, 0x82, 0x00],
+    [0xff, 0x87, 0x00],
+    [0xff, 0x8d, 0x0b],
+    [0xff, 0x92, 0x1d],
+    [0xff, 0x98, 0x29],
+    [0xff, 0x9d, 0x33],
+    [0xff, 0xa2, 0x3c],
+    [0xff, 0xa6, 0x45],
+    [0xff, 0xaa, 0x4d],
+    [0xff, 0xae, 0x54],
+    [0xff, 0xb2, 0x5b],
+    [0xff, 0xb6, 0x62],
+    [0xff, 0xb9, 0x69],
+    [0xff, 0xbd, 0x6f],
+    [0xff, 0xc0, 0x76],
+    [0xff, 0xc3, 0x7c],
+    [0xff, 0xc6, 0x82],
+    [0xff, 0xc9, 0x87],
+    [0xff, 0xcb, 0x8d],
+    [0xff, 0xce, 0x92],
+    [0xff, 0xd0, 0x97],
+    [0xff, 0xd3, 0x9c],
+    [0xff, 0xd5, 0xa1],
+    [0xff, 0xd7, 0xa6],
+    [0xff, 0xd9, 0xab],
+    [0xff, 0xdb, 0xaf],
+    [0xff, 0xdd, 0xb4],
+    [0xff, 0xdf, 0xb8],
+    [0xff, 0xe1, 0xbc],
+    [0xff, 0xe2, 0xc0],
+    [0xff, 0xe4, 0xc4],
+    [0xff, 0xe5, 0xc8],
+    [0xff, 0xe7, 0xcc],
+    [0xff, 0xe8, 0xd0],
+    [0xff, 0xea, 0xd3],
+    [0xff, 0xeb, 0xd7],
+    [0xff, 0xed, 0xda],
+    [0xff, 0xee, 0xde],
+    [0xff, 0xef, 0xe1],
+    [0xff, 0xf0, 0xe4],
+    [0xff, 0xf1, 0xe7],
+    [0xff, 0xf3, 0xea],
+    [0xff, 0xf4, 0xed],
+    [0xff, 0xf5, 0xf0],
+    [0xff, 0xf6, 0xf3],
+    [0xff, 0xf7, 0xf7],
+    [0xff, 0xf8, 0xf8],
+    [0xff, 0xf9, 0xfb],
+    [0xff, 0xf9, 0xfd],
+    [0xfe, 0xfa, 0xff],
+    [0xfc, 0xf8, 0xff],
+    [0xfa, 0xf7, 0xff],
+    [0xf7, 0xf5, 0xff],
+    [0xf5, 0xf4, 0xff],
+    [0xf3, 0xf3, 0xff],
+    [0xf1, 0xf1, 0xff],
+    [0xef, 0xf0, 0xff],
+    [0xee, 0xef, 0xff],
+    [0xec, 0xee, 0xff],
+    [0xea, 0xed, 0xff],
+    [0xe9, 0xec, 0xff],
+    [0xe7, 0xea, 0xff],
+    [0xe5, 0xe9, 0xff],
+    [0xe4, 0xe9, 0xff],
+    [0xe3, 0xe8, 0xff],
+    [0xe1, 0xe7, 0xff],
+    [0xe0, 0xe6, 0xff],
+    [0xdf, 0xe5, 0xff],
+    [0xdd, 0xe4, 0xff],
+    [0xdc, 0xe3, 0xff],
+    [0xdb, 0xe2, 0xff],
+    [0xda, 0xe2, 0xff],
+    [0xd9, 0xe1, 0xff],
+    [0xd8, 0xe0, 0xff],
+    [0xd7, 0xdf, 0xff],
+    [0xd6, 0xdf, 0xff],
+    [0xd5, 0xde, 0xff],
+    [0xd4, 0xdd, 0xff],
+    [0xd3, 0xdd, 0xff],
+    [0xd2, 0xdc, 0xff],
+    [0xd1, 0xdc, 0xff],
+    [0xd0, 0xdb, 0xff],
+    [0xcf, 0xda, 0xff],
+];
+
+/// Whether the segments of the model take a color temperature
+pub fn segments_have_color_temperature(sku: &str) -> bool {
+    sku == "H16B0"
+}
+
+/// The device accepts multiples of 100K
+fn kelvin_step(kelvin: u32) -> u32 {
+    (kelvin.clamp(1000, 10000) + 50) / 100 * 100
+}
+
+pub fn segments_color_temperature(mask: u32, kelvin: u32) -> Vec<u8> {
+    let kelvin = kelvin_step(kelvin);
+    let [r, g, b] = KELVIN_COLORS[(kelvin as usize - 1000) / 100];
+    let [hi, lo] = (kelvin as u16).to_be_bytes();
+    let [m0, m1, m2, _] = mask.to_le_bytes();
+    vec![
+        0x33, 0x05, 0x15, 0x01, 0xff, 0xff, 0xff, hi, lo, r, g, b, m0, m1, m2,
+    ]
+}
+
+/// Whether the model has the setting that blends the colors of
+/// neighbouring segments into one another
+pub fn has_gradient_toggle(sku: &str) -> bool {
+    sku == "H16B0"
+}
+
+pub fn gradient(on: bool) -> Vec<u8> {
+    vec![0x33, 0xa3, on as u8]
+}
+
+/// The number of positions that can be painted individually, for those
+/// models that we know to accept a painting via the LAN API. On the
+/// H16B0, found by painting on the device, the bar has 6 for each of
+/// its segments and the rings have 2 for each of theirs, in the order
+/// of the segments.
+pub fn paint_positions(sku: &str) -> Option<usize> {
+    match sku {
+        "H16B0" => Some(66),
+        _ => None,
+    }
+}
+
+/// Parses a list of colors such as `#ff0000, #00ff00 0000ff`
+pub fn parse_colors(text: &str) -> anyhow::Result<Vec<DeviceColor>> {
+    let mut colors = vec![];
+    for word in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let hex = word.trim_start_matches('#');
+        if hex.is_empty() {
+            continue;
+        }
+        let value = match hex.len() {
+            6 => u32::from_str_radix(hex, 16).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| anyhow::anyhow!("'{word}' is not a color of the form #rrggbb"))?;
+        let [_, r, g, b] = value.to_be_bytes();
+        colors.push(DeviceColor { r, g, b });
+    }
+    if !(1..=16).contains(&colors.len()) {
+        anyhow::bail!("expected 1 to 16 colors, got {}", colors.len());
+    }
+    Ok(colors)
+}
+
+/// Spreads the colors evenly over `count` positions, blending from
+/// each to the next
+fn blend(colors: &[DeviceColor], count: usize) -> Vec<DeviceColor> {
+    (0..count)
+        .map(|n| {
+            if colors.len() < 2 || count < 2 {
+                return colors[0];
+            }
+            let at = n as f32 / (count - 1) as f32 * (colors.len() - 1) as f32;
+            let index = (at as usize).min(colors.len() - 2);
+            let fraction = at - index as f32;
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * fraction).round() as u8;
+            let (a, b) = (colors[index], colors[index + 1]);
+            DeviceColor {
+                r: mix(a.r, b.r),
+                g: mix(a.g, b.g),
+                b: mix(a.b, b.b),
+            }
+        })
+        .collect()
+}
+
+/// A multi-packet upload of the given kind; the same framing as that of
+/// the parameters of a scene
+fn upload(kind: u8, body: &[u8]) -> Vec<Vec<u8>> {
+    let mut data = vec![0xa3, 0x00, 0x01, 0x00 /* line count */, kind];
+    let mut num_lines = 0u8;
+    let mut last_line_marker = 1;
+    for b in body {
+        if data.len().is_multiple_of(19) {
+            num_lines += 1;
+            data.push(0xa3);
+            last_line_marker = data.len();
+            data.push(num_lines);
+        }
+        data.push(*b);
+    }
+    data[last_line_marker] = 0xff;
+    data[3] = num_lines + 1;
+    data.chunks(19).map(|line| line.to_vec()).collect()
+}
+
+/// The packets that paint the device with a blend of the colors, which
+/// is what the Govee app calls "Vibrant": each position is given its
+/// own color, and the painting is then selected.
+///
+/// The layout of the painting is that which
+/// <https://github.com/teh-hippo/ha-govee-led-ble/blob/master/tools/ble/kaitai/speculative/h607c_paint_body.ksy>
+/// assumes for the H607C.
+pub fn paint_blend(colors: &[DeviceColor], positions: usize) -> Vec<Vec<u8>> {
+    const UPWARD: u8 = 9;
+    const SELECT_PAINTING: u16 = 900;
+
+    let colors = blend(colors, positions);
+    // direction, speed, then the brightness and color of the background
+    let mut body = vec![UPWARD, 0, 100, 0, 0, 0, colors.len() as u8];
+    for (position, color) in colors.iter().enumerate() {
+        body.extend_from_slice(&[1, color.r, color.g, color.b, position as u8]);
+    }
+
+    let [lo, hi] = SELECT_PAINTING.to_le_bytes();
+    let mut packets = upload(0x03, &body);
+    packets.push(vec![0x33, 0x05, 0x0a, lo, hi]);
+    packets
+}
+
 /// The device has no way to switch a single segment off;
 /// this is as dark as a segment gets
 const MIN_SEGMENT_BRIGHTNESS: u8 = 1;
@@ -75,6 +302,9 @@ pub struct SegmentLevel {
     pub brightness: u8,
     pub off: bool,
     pub color: Option<DeviceColor>,
+    /// Set in place of the color when the segment was given a color
+    /// temperature
+    pub kelvin: Option<u32>,
 }
 
 impl SegmentLevel {
@@ -85,6 +315,18 @@ impl SegmentLevel {
             brightness: 100,
             off: false,
             color,
+            kelvin: None,
+        }
+    }
+
+    /// Records a new color or color temperature; one replaces the other
+    pub fn set_color(&mut self, color: Option<DeviceColor>, kelvin: Option<u32>) {
+        if let Some(kelvin) = kelvin {
+            self.kelvin = Some(kelvin_step(kelvin));
+            self.color = None;
+        } else if color.is_some() {
+            self.color = color;
+            self.kelvin = None;
         }
     }
 }
@@ -109,9 +351,12 @@ pub fn segment_command(
     on: bool,
     color: Option<DeviceColor>,
     brightness: Option<u8>,
+    kelvin: Option<u32>,
 ) -> (Vec<Vec<u8>>, SegmentLevel) {
     let remembered = previous.map(|level| level.brightness).unwrap_or(100);
-    let color_now = color.or(previous.and_then(|level| level.color));
+    let mut colored = previous.unwrap_or(SegmentLevel::reset(None));
+    colored.set_color(color, kelvin);
+    let (color_now, kelvin_now) = (colored.color, colored.kelvin);
 
     if !on {
         return (
@@ -120,6 +365,7 @@ pub fn segment_command(
                 brightness: remembered,
                 off: true,
                 color: color_now,
+                kelvin: kelvin_now,
             },
         );
     }
@@ -134,7 +380,9 @@ pub fn segment_command(
     };
 
     let mut packets = vec![];
-    if let Some(color) = color {
+    if let Some(kelvin) = kelvin {
+        packets.push(segments_color_temperature(segment_mask(segment), kelvin));
+    } else if let Some(color) = color {
         packets.push(segment_color(segment, color));
     }
     if let Some(brightness) = brightness {
@@ -147,6 +395,7 @@ pub fn segment_command(
             brightness: brightness.unwrap_or(remembered),
             off: false,
             color: color_now,
+            kelvin: kelvin_now,
         },
     )
 }
@@ -330,7 +579,8 @@ impl LightZone {
                 let kelvin = (kelvin.clamp(min_kelvin, max_kelvin) + 50) / 100 * 100;
                 Some(self.control(SET_COLOR, &(kelvin as u16).to_be_bytes()))
             }
-            ZoneKind::Color | ZoneKind::MaskedColor(_) | ZoneKind::Segments(_) => None,
+            ZoneKind::Segments(mask) => Some(segments_color_temperature(mask, kelvin)),
+            ZoneKind::Color | ZoneKind::MaskedColor(_) => None,
         }
     }
 }
@@ -373,16 +623,16 @@ mod tests {
     fn segment_off_is_lowest_brightness_and_on_restores() {
         let hexes = |packets: Vec<Vec<u8>>| packets.into_iter().map(hex).collect::<Vec<_>>();
 
-        let (packets, level) = segment_command(2, None, true, None, Some(40));
+        let (packets, level) = segment_command(2, None, true, None, Some(40), None);
         assert_eq!(hexes(packets), ["3305150228040000"]);
 
-        let (packets, level) = segment_command(2, Some(level), false, None, None);
+        let (packets, level) = segment_command(2, Some(level), false, None, None, None);
         assert_eq!(hexes(packets), ["3305150201040000"]);
 
         // Off twice must not lose the brightness to restore
-        let (_, level) = segment_command(2, Some(level), false, None, None);
+        let (_, level) = segment_command(2, Some(level), false, None, None, None);
 
-        let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None);
+        let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None, None);
         assert_eq!(
             hexes(packets),
             ["330515010102030000000000040000", "3305150228040000"]
@@ -390,9 +640,9 @@ mod tests {
 
         // Already on: a color leaves the brightness alone, and
         // switching on again has nothing to do
-        let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None);
+        let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None, None);
         assert_eq!(hexes(packets), ["330515010102030000000000040000"]);
-        let (packets, level) = segment_command(2, Some(level), true, None, None);
+        let (packets, level) = segment_command(2, Some(level), true, None, None, None);
         assert!(packets.is_empty());
         assert_eq!(
             level,
@@ -400,13 +650,14 @@ mod tests {
                 brightness: 40,
                 off: false,
                 color: Some(COLOR),
+                kelvin: None,
             }
         );
 
         // With no record of the segment, we set a brightness that we know
-        let (packets, _) = segment_command(2, None, true, None, None);
+        let (packets, _) = segment_command(2, None, true, None, None, None);
         assert_eq!(hexes(packets), ["3305150264040000"]);
-        let (packets, _) = segment_command(2, None, true, Some(COLOR), None);
+        let (packets, _) = segment_command(2, None, true, Some(COLOR), None, None);
         assert_eq!(
             hexes(packets),
             ["330515010102030000000000040000", "3305150264040000"]
@@ -454,7 +705,12 @@ mod tests {
             hex(lower.color(COLOR).unwrap()),
             "33051501010203000000000000f001"
         );
-        assert_eq!(lower.color_temperature(4000), None);
+        // A color temperature goes into the segment packet along with
+        // the color that stands for it
+        assert_eq!(
+            hex(lower.color_temperature(2710).unwrap()),
+            "33051501ffffff0a8cffae5400f001"
+        );
         assert_eq!(
             zones("H16B0")
                 .iter()
@@ -462,6 +718,78 @@ mod tests {
                 .sum::<u32>(),
             all_segments_mask(17)
         );
+    }
+
+    #[test]
+    fn segment_color_temperature_replaces_color() {
+        let (packets, level) = segment_command(0, None, true, Some(COLOR), None, None);
+        assert_eq!(packets.len(), 2);
+        assert_eq!((level.color, level.kelvin), (Some(COLOR), None));
+
+        let (packets, level) = segment_command(0, Some(level), true, None, None, Some(6500));
+        assert_eq!(
+            packets.into_iter().map(hex).collect::<Vec<_>>(),
+            ["33051501ffffff1964fff9fb010000"]
+        );
+        assert_eq!((level.color, level.kelvin), (None, Some(6500)));
+
+        let (_, level) = segment_command(0, Some(level), true, Some(COLOR), None, None);
+        assert_eq!((level.color, level.kelvin), (Some(COLOR), None));
+    }
+
+    #[test]
+    fn colors_are_parsed_and_blended() {
+        let colors = parse_colors("#ff0000, 0000ff").unwrap();
+        assert_eq!(colors.len(), 2);
+        assert!(parse_colors("red").is_err());
+        assert!(parse_colors("").is_err());
+
+        let blended = blend(&colors, 3);
+        assert_eq!(blended[0], DeviceColor { r: 255, g: 0, b: 0 });
+        assert_eq!(
+            blended[1],
+            DeviceColor {
+                r: 128,
+                g: 0,
+                b: 128
+            }
+        );
+        assert_eq!(blended[2], DeviceColor { r: 0, g: 0, b: 255 });
+        assert_eq!(blend(&colors[..1], 3), vec![colors[0]; 3]);
+    }
+
+    /// The framing is that of a painting that the H16B0 has shown
+    #[test]
+    fn upload_framing() {
+        let mut body = vec![9, 0, 100, 0, 0, 0, 2];
+        body.extend([10, 0xff, 0, 0]);
+        body.extend(0..10u8);
+        body.extend([10, 0, 0, 0xff]);
+        body.extend(10..20u8);
+        assert_eq!(
+            upload(0x03, &body).into_iter().map(hex).collect::<Vec<_>>(),
+            [
+                "a300010303090064000000020aff0000000102",
+                "a301030405060708090a0000ff0a0b0c0d0e0f",
+                "a3ff10111213",
+            ]
+        );
+    }
+
+    #[test]
+    fn paint_blend_gives_each_position_a_color() {
+        let colors = parse_colors("ff0000 0000ff").unwrap();
+        let packets = paint_blend(&colors, paint_positions("H16B0").unwrap());
+        assert_eq!(hex(packets.last().unwrap().clone()), "33050a8403");
+        // 7 bytes of header and 5 for each of the 66 positions, in lines
+        // of 17 after the first, which also holds the kind
+        let body: usize = 7 + 5 * 66;
+        assert_eq!(packets.len() - 1, 1 + (body - 14).div_ceil(17));
+        assert_eq!(
+            &packets[0][..12],
+            [0xa3, 0, 1, 20, 3, 9, 0, 100, 0, 0, 0, 66]
+        );
+        assert_eq!(gradient(true), [0x33, 0xa3, 1]);
     }
 
     #[test]

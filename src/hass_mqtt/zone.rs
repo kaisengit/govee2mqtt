@@ -35,15 +35,26 @@ impl ZoneLight {
     pub fn new(device: &ServiceDevice, state: &StateHandle, zone: &'static LightZone) -> Self {
         let id = topic_safe_id(device);
 
-        let (color_mode, min_mireds, max_mireds) = match zone.kind {
-            ZoneKind::Color | ZoneKind::MaskedColor(_) | ZoneKind::Segments(_) => {
-                ("rgb", None, None)
+        let (color_modes, min_mireds, max_mireds) = match zone.kind {
+            ZoneKind::Color | ZoneKind::MaskedColor(_) => (vec!["rgb"], None, None),
+            ZoneKind::Segments(_) => {
+                match device
+                    .get_color_temperature_range()
+                    .filter(|_| lan_parts::segments_have_color_temperature(&device.sku))
+                {
+                    Some((min, max)) => (
+                        vec!["rgb", "color_temp"],
+                        Some(kelvin_to_mired(max)),
+                        Some(kelvin_to_mired(min)),
+                    ),
+                    None => (vec!["rgb"], None, None),
+                }
             }
             ZoneKind::White {
                 min_kelvin,
                 max_kelvin,
             } => (
-                "color_temp",
+                vec!["color_temp"],
                 // Note that min and max are swapped by the translation
                 // from kelvin to mired
                 Some(kelvin_to_mired(max_kelvin)),
@@ -67,7 +78,7 @@ impl ZoneLight {
                 command_topic: format!("gv2mqtt/zone/{id}/{zone}/command", zone = zone.id),
                 state_topic: zone_state_topic(device, zone.id),
                 optimistic: false,
-                supported_color_modes: vec![color_mode.to_string()],
+                supported_color_modes: color_modes.into_iter().map(String::from).collect(),
                 brightness: true,
                 brightness_scale: 100,
                 icon: Some(zone.icon.to_string()),
@@ -239,20 +250,33 @@ pub async fn mqtt_zone_light_command(
     if !packets.is_empty() {
         state.device_send_lan_packets(&device, packets).await?;
     }
+    // A zone has either a color or a color temperature; not every
+    // zone can take both
+    let color = command.color.filter(|c| zone.color(*c).is_some());
+    let color_temp = command
+        .color_temp
+        .filter(|t| zone.color_temperature(mired_to_kelvin(*t)).is_some());
     if let Some(mask) = zone.segments() {
         state
-            .note_lan_segments_set(&device.id, mask, command.color, command.brightness)
+            .note_lan_segments_set(
+                &device.id,
+                mask,
+                color,
+                color_temp.map(mired_to_kelvin),
+                command.brightness,
+            )
             .await;
     }
 
-    let has_color = zone.color(DeviceColor { r: 0, g: 0, b: 0 }).is_some();
     state
         .update_lan_zone_state(&device.id, zone.id, |zone| {
             zone.on = true;
-            if has_color {
-                zone.color = command.color.or(zone.color);
-            } else {
-                zone.color_temp = command.color_temp.or(zone.color_temp);
+            if color_temp.is_some() {
+                zone.color_temp = color_temp;
+                zone.color = None;
+            } else if color.is_some() {
+                zone.color = color;
+                zone.color_temp = None;
             }
             zone.brightness = command.brightness.or(zone.brightness);
         })

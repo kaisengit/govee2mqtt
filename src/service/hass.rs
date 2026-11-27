@@ -6,6 +6,7 @@ use crate::hass_mqtt::enumerator::{enumerate_all_entites, enumerate_entities_for
 use crate::hass_mqtt::humidifier::{mqtt_device_set_work_mode, mqtt_humidifier_set_target};
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::number::mqtt_number_command;
+use crate::hass_mqtt::paint::{mqtt_gradient_command, mqtt_vibrant_command};
 use crate::hass_mqtt::select::mqtt_set_mode_scene;
 use crate::hass_mqtt::zone::{mqtt_ripple_speed_command, mqtt_zone_light_command};
 use crate::lan_api::DeviceColor;
@@ -418,7 +419,12 @@ async fn mqtt_light_command(
                 .await
                 .set_active_scene(None);
             state
-                .device_lan_reset_segments(&device, count, command.color)
+                .device_lan_reset_segments(
+                    &device,
+                    count,
+                    command.color,
+                    command.color_temp.map(mired_to_kelvin),
+                )
                 .await
                 .context("mqtt_light_command: state.device_lan_reset_segments")?;
         }
@@ -588,7 +594,10 @@ async fn mqtt_light_segment_command(
 
     // Switching on without saying how is what a group of lights gets
     // when it is switched on or toggled as a whole
-    let plain_on = on && command.color.is_none() && command.brightness.is_none();
+    let plain_on = on
+        && command.color.is_none()
+        && command.color_temp.is_none()
+        && command.brightness.is_none();
     if lan_segments.is_some() && plain_on && state.part_on_belongs_to_device_command(&id).await {
         log::info!("Ignoring ON for {target} segment {segment}: the device was just commanded");
         return Ok(());
@@ -611,8 +620,19 @@ async fn mqtt_light_segment_command(
         if segment >= count {
             anyhow::bail!("{device} has no segment {segment}");
         }
+        let kelvin = command
+            .color_temp
+            .filter(|_| crate::lan_parts::segments_have_color_temperature(&device.sku))
+            .map(mired_to_kelvin);
         return state
-            .device_lan_segment_command(&device, segment, on, command.color, command.brightness)
+            .device_lan_segment_command(
+                &device,
+                segment,
+                on,
+                command.color,
+                command.brightness,
+                kelvin,
+            )
             .await;
     }
 
@@ -843,6 +863,12 @@ async fn run_mqtt_loop(
                 "gv2mqtt/ripple-speed/:id/command",
                 mqtt_ripple_speed_command,
             )
+            .await?;
+        router
+            .route("gv2mqtt/gradient/:id/command", mqtt_gradient_command)
+            .await?;
+        router
+            .route("gv2mqtt/vibrant/:id/command", mqtt_vibrant_command)
             .await?;
 
         tokio::time::sleep(HASS_REGISTER_DELAY).await;

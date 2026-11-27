@@ -154,6 +154,12 @@ impl DeviceLight {
             match level {
                 None => json!({"state": null}),
                 Some(level) if level.off => json!({"state": "OFF"}),
+                Some(level) if level.kelvin.is_some() => json!({
+                    "state": "ON",
+                    "color_mode": "color_temp",
+                    "color_temp": kelvin_to_mired(level.kelvin.unwrap_or_default()),
+                    "brightness": level.brightness,
+                }),
                 Some(level) => match level.color {
                     Some(color) => json!({
                         "state": "ON",
@@ -222,7 +228,11 @@ impl DeviceLight {
             supported_color_modes.push("rgb".to_string());
         }
 
-        let (min_mireds, max_mireds) = if segment.is_some() {
+        let segment_has_color_temperature =
+            crate::lan_parts::segments_have_color_temperature(&device.sku)
+                && device.lan_device.is_some()
+                && device.http_device_info.is_none();
+        let (min_mireds, max_mireds) = if segment.is_some() && !segment_has_color_temperature {
             (None, None)
         } else if let Some((min, max)) = device.get_color_temperature_range() {
             supported_color_modes.push("color_temp".to_string());
