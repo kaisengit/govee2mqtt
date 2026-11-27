@@ -15,29 +15,44 @@ use crate::lan_api::DeviceColor;
 pub fn segment_count(sku: &str) -> Option<u32> {
     match sku {
         "H7025" => Some(15),
+        // A vertical bar of 8, an upper ring of 4 and a lower ring of 5
+        "H16B0" => Some(17),
         _ => None,
     }
 }
 
-fn segment_mask(segment: u32) -> u16 {
-    1u16 << segment
+/// What a segment is called in Home Assistant, for those models whose
+/// segments belong to distinct parts of the device
+pub fn segment_name(sku: &str, segment: u32) -> Option<String> {
+    match (sku, segment) {
+        ("H16B0", 0..=7) => Some(format!("Bar {}", segment + 1)),
+        ("H16B0", 8..=11) => Some(format!("Upper Ring {}", segment - 7)),
+        ("H16B0", 12..=16) => Some(format!("Lower Ring {}", segment - 11)),
+        _ => None,
+    }
+}
+
+fn segment_mask(segment: u32) -> u32 {
+    1u32 << segment
 }
 
 /// The mask that addresses every segment of a device that has `count`
-pub fn all_segments_mask(count: u32) -> u16 {
-    ((1u32 << count) - 1) as u16
+pub fn all_segments_mask(count: u32) -> u32 {
+    (1u32 << count) - 1
 }
 
-pub fn segments_color(mask: u16, color: DeviceColor) -> Vec<u8> {
-    let [lo, hi] = mask.to_le_bytes();
+/// The segments are selected by a mask of up to 24 bits, least
+/// significant byte first
+pub fn segments_color(mask: u32, color: DeviceColor) -> Vec<u8> {
+    let [m0, m1, m2, _] = mask.to_le_bytes();
     vec![
-        0x33, 0x05, 0x15, 0x01, color.r, color.g, color.b, 0, 0, 0, 0, 0, lo, hi,
+        0x33, 0x05, 0x15, 0x01, color.r, color.g, color.b, 0, 0, 0, 0, 0, m0, m1, m2,
     ]
 }
 
-pub fn segments_brightness(mask: u16, percent: u8) -> Vec<u8> {
-    let [lo, hi] = mask.to_le_bytes();
-    vec![0x33, 0x05, 0x15, 0x02, percent.min(100), lo, hi]
+pub fn segments_brightness(mask: u32, percent: u8) -> Vec<u8> {
+    let [m0, m1, m2, _] = mask.to_le_bytes();
+    vec![0x33, 0x05, 0x15, 0x02, percent.min(100), m0, m1, m2]
 }
 
 pub fn segment_color(segment: u32, color: DeviceColor) -> Vec<u8> {
@@ -144,6 +159,10 @@ pub enum ZoneKind {
     MaskedColor(u16),
     /// White light with an adjustable color temperature
     White { min_kelvin: u32, max_kelvin: u32 },
+    /// A part of the device that is made up of the segments in this
+    /// mask: it has its own power state, while its color and brightness
+    /// are those of its segments
+    Segments(u32),
 }
 
 /// A light source of a lamp that has several of them
@@ -156,6 +175,9 @@ pub struct LightZone {
     pub kind: ZoneKind,
     /// The device switches this zone off when this one is switched on
     pub excludes: Option<&'static str>,
+    /// The device switches this zone along with this one, so it has to
+    /// be put back to what it was
+    pub restores: Option<&'static str>,
     source: u8,
 }
 
@@ -166,6 +188,7 @@ const H60B0_ZONES: &[LightZone] = &[
         icon: "mdi:waves",
         kind: ZoneKind::Color,
         excludes: Some("lower"),
+        restores: None,
         source: 1,
     },
     LightZone {
@@ -174,6 +197,7 @@ const H60B0_ZONES: &[LightZone] = &[
         icon: "mdi:led-strip-variant",
         kind: ZoneKind::MaskedColor(0x00ff),
         excludes: None,
+        restores: None,
         source: 2,
     },
     LightZone {
@@ -185,6 +209,7 @@ const H60B0_ZONES: &[LightZone] = &[
             max_kelvin: 6500,
         },
         excludes: Some("ripple"),
+        restores: None,
         source: 3,
     },
 ];
@@ -200,9 +225,43 @@ pub struct ZoneState {
     pub brightness: Option<u8>,
 }
 
+/// Found by trying the packets of the H60B0 and of the H607C on the
+/// device: part 0 is the bar and part 2 the lower ring, while part 1
+/// switches both rings.
+const H16B0_ZONES: &[LightZone] = &[
+    LightZone {
+        id: "bar",
+        name: "Bar",
+        icon: "mdi:led-strip",
+        kind: ZoneKind::Segments(0x0000ff),
+        excludes: None,
+        restores: None,
+        source: 0,
+    },
+    LightZone {
+        id: "upper",
+        name: "Upper Ring",
+        icon: "mdi:circle-outline",
+        kind: ZoneKind::Segments(0x000f00),
+        excludes: None,
+        restores: Some("lower"),
+        source: 1,
+    },
+    LightZone {
+        id: "lower",
+        name: "Lower Ring",
+        icon: "mdi:circle-outline",
+        kind: ZoneKind::Segments(0x01f000),
+        excludes: None,
+        restores: None,
+        source: 2,
+    },
+];
+
 pub fn zones(sku: &str) -> &'static [LightZone] {
     match sku {
         "H60B0" => H60B0_ZONES,
+        "H16B0" => H16B0_ZONES,
         _ => &[],
     }
 }
@@ -233,7 +292,18 @@ impl LightZone {
     }
 
     pub fn brightness(&self, percent: u8) -> Vec<u8> {
-        self.control(SET_BRIGHTNESS, &[percent.min(100)])
+        match self.kind {
+            ZoneKind::Segments(mask) => segments_brightness(mask, percent),
+            _ => self.control(SET_BRIGHTNESS, &[percent.min(100)]),
+        }
+    }
+
+    /// The segments that make up the zone, if that is what it is
+    pub fn segments(&self) -> Option<u32> {
+        match self.kind {
+            ZoneKind::Segments(mask) => Some(mask),
+            _ => None,
+        }
     }
 
     /// Returns None if the zone has no color control
@@ -244,6 +314,7 @@ impl LightZone {
                 // would take precedence over the color
                 Some(self.control(SET_COLOR, &[color.r, color.g, color.b, 0, 0]))
             }
+            ZoneKind::Segments(mask) => Some(segments_color(mask, color)),
             ZoneKind::White { .. } => None,
         }
     }
@@ -259,7 +330,7 @@ impl LightZone {
                 let kelvin = (kelvin.clamp(min_kelvin, max_kelvin) + 50) / 100 * 100;
                 Some(self.control(SET_COLOR, &(kelvin as u16).to_be_bytes()))
             }
-            ZoneKind::Color | ZoneKind::MaskedColor(_) => None,
+            ZoneKind::Color | ZoneKind::MaskedColor(_) | ZoneKind::Segments(_) => None,
         }
     }
 }
@@ -285,14 +356,17 @@ mod tests {
 
     #[test]
     fn segment_packets() {
-        assert_eq!(hex(segment_color(1, COLOR)), "3305150101020300000000000200");
+        assert_eq!(
+            hex(segment_color(1, COLOR)),
+            "330515010102030000000000020000"
+        );
         // Segments beyond the 8th are in the second byte of the mask
         assert_eq!(
             hex(segment_color(13, COLOR)),
-            "3305150101020300000000000020"
+            "330515010102030000000000002000"
         );
-        assert_eq!(hex(segment_brightness(2, 40)), "33051502280400");
-        assert_eq!(hex(segment_brightness(14, 200)), "33051502640040");
+        assert_eq!(hex(segment_brightness(2, 40)), "3305150228040000");
+        assert_eq!(hex(segment_brightness(14, 200)), "3305150264004000");
     }
 
     #[test]
@@ -300,10 +374,10 @@ mod tests {
         let hexes = |packets: Vec<Vec<u8>>| packets.into_iter().map(hex).collect::<Vec<_>>();
 
         let (packets, level) = segment_command(2, None, true, None, Some(40));
-        assert_eq!(hexes(packets), ["33051502280400"]);
+        assert_eq!(hexes(packets), ["3305150228040000"]);
 
         let (packets, level) = segment_command(2, Some(level), false, None, None);
-        assert_eq!(hexes(packets), ["33051502010400"]);
+        assert_eq!(hexes(packets), ["3305150201040000"]);
 
         // Off twice must not lose the brightness to restore
         let (_, level) = segment_command(2, Some(level), false, None, None);
@@ -311,13 +385,13 @@ mod tests {
         let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None);
         assert_eq!(
             hexes(packets),
-            ["3305150101020300000000000400", "33051502280400"]
+            ["330515010102030000000000040000", "3305150228040000"]
         );
 
         // Already on: a color leaves the brightness alone, and
         // switching on again has nothing to do
         let (packets, level) = segment_command(2, Some(level), true, Some(COLOR), None);
-        assert_eq!(hexes(packets), ["3305150101020300000000000400"]);
+        assert_eq!(hexes(packets), ["330515010102030000000000040000"]);
         let (packets, level) = segment_command(2, Some(level), true, None, None);
         assert!(packets.is_empty());
         assert_eq!(
@@ -331,11 +405,11 @@ mod tests {
 
         // With no record of the segment, we set a brightness that we know
         let (packets, _) = segment_command(2, None, true, None, None);
-        assert_eq!(hexes(packets), ["33051502640400"]);
+        assert_eq!(hexes(packets), ["3305150264040000"]);
         let (packets, _) = segment_command(2, None, true, Some(COLOR), None);
         assert_eq!(
             hexes(packets),
-            ["3305150101020300000000000400", "33051502640400"]
+            ["330515010102030000000000040000", "3305150264040000"]
         );
     }
 
@@ -345,9 +419,49 @@ mod tests {
 
         assert_eq!(
             hexes(reset_segments(15, Some(COLOR))),
-            ["330515010102030000000000ff7f", "3305150264ff7f"]
+            ["330515010102030000000000ff7f00", "3305150264ff7f00"]
         );
-        assert_eq!(hexes(reset_segments(15, None)), ["3305150264ff7f"]);
+        assert_eq!(hexes(reset_segments(15, None)), ["3305150264ff7f00"]);
+    }
+
+    #[test]
+    fn h16b0_parts() {
+        assert_eq!(segment_count("H16B0"), Some(17));
+        assert_eq!(all_segments_mask(17), 0x01ffff);
+        // The last segment is in the third byte of the mask
+        assert_eq!(hex(segment_brightness(16, 5)), "3305150205000001");
+        assert_eq!(segment_name("H16B0", 0).unwrap(), "Bar 1");
+        assert_eq!(segment_name("H16B0", 8).unwrap(), "Upper Ring 1");
+        assert_eq!(segment_name("H16B0", 16).unwrap(), "Lower Ring 5");
+        assert_eq!(segment_name("H7025", 0), None);
+
+        let bar = zone("H16B0", "bar").unwrap();
+        let upper = zone("H16B0", "upper").unwrap();
+        let lower = zone("H16B0", "lower").unwrap();
+        assert_eq!(hex(bar.power(false)), "33300000");
+        assert_eq!(hex(upper.power(true)), "33300101");
+        assert_eq!(hex(lower.power(true)), "33300201");
+        assert_eq!(upper.restores, Some("lower"));
+
+        // Color and brightness address the segments of the part, which
+        // between them are all the segments of the device
+        assert_eq!(hex(bar.brightness(40)), "3305150228ff0000");
+        assert_eq!(
+            hex(upper.color(COLOR).unwrap()),
+            "330515010102030000000000000f00"
+        );
+        assert_eq!(
+            hex(lower.color(COLOR).unwrap()),
+            "33051501010203000000000000f001"
+        );
+        assert_eq!(lower.color_temperature(4000), None);
+        assert_eq!(
+            zones("H16B0")
+                .iter()
+                .filter_map(|z| z.segments())
+                .sum::<u32>(),
+            all_segments_mask(17)
+        );
     }
 
     #[test]

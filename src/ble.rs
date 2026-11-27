@@ -422,6 +422,15 @@ const SCENE_PREFIX_RULES: &[ScenePrefixRules] = &[
         line_prefix: 0xa3,
         prefixes: &[],
     },
+    // The scenes of the H16B0 start with the 0x0a marker of a layered
+    // scene, which is what the device expects as the type of the upload.
+    // Found by trying it on the device; the same is assumed of the H607C by
+    // <https://github.com/teh-hippo/ha-govee-led-ble/blob/master/tools/ble/kaitai/speculative/h607c_scene_body.ksy>
+    ScenePrefixRules {
+        skus: &["H16B0"],
+        line_prefix: 0xa3,
+        prefixes: &[],
+    },
     ScenePrefixRules {
         skus: &["H70C4"],
         line_prefix: 0xa4,
@@ -792,6 +801,21 @@ a3 ff ff ff fe 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a2
             "H6199".to_string(),
         );
         assert!(scene_hex(&other).starts_with("a3 00 01 04 02 51 00 21 0a"));
+    }
+
+    /// The H16B0 takes its scene parameters as they are, without the
+    /// generic 0x02 in front of them
+    #[test]
+    fn scene_command_h16b0() {
+        let params = [0x0a, 0x01, 0x03, 0xaa, 0xbb, 0xcc];
+        let command = SetSceneCode::new(
+            16006,
+            data_encoding::BASE64.encode(&params),
+            "H16B0".to_string(),
+        );
+        let hex = scene_hex(&command);
+        // A single line, so it is marked as the last one
+        assert!(hex.starts_with("a3 ff 01 01 0a 01 03 aa bb cc"), "{hex}");
     }
 
     /// A scene without parameters is selected by its code alone.

@@ -108,6 +108,9 @@ For a few models, yes; govee2mqtt then sends the same commands that the
 Govee app sends over bluetooth via the LAN API:
 
 * H7025: a `Segment 00X` light entity for each of its 15 bulbs.
+* H16B0: a light entity for each of its 17 sections (`Bar 1`-`8`,
+  `Upper Ring 1`-`4`, `Lower Ring 1`-`5`), and `Bar`, `Upper Ring` and
+  `Lower Ring` entities that switch those parts and set them as a whole.
 * H60B0: `Ripple Light`, `Side Light` and `Lower Light` entities, and a
   `Ripple Flow Rate` number entity.
 

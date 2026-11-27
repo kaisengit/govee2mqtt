@@ -511,8 +511,22 @@ struct SceneSpeedOffsets {
 
 fn parse_scene(data: &[u8]) -> anyhow::Result<SceneSpeedOffsets> {
     if !is_combined_scene(data) {
+        let layers = match (parse_layers(data), data) {
+            (Ok(layers), _) => layers,
+            // The layers of some models (eg: H16B0) are behind the same
+            // 0x0a marker as those of a combined scene, with nothing else
+            // around them
+            (Err(err), [0x0a, layers @ ..]) => {
+                let mut layers = parse_layers(layers).map_err(|_| err)?;
+                for (body_start, _) in &mut layers {
+                    *body_start += 1;
+                }
+                layers
+            }
+            (Err(err), _) => return Err(err),
+        };
         return Ok(SceneSpeedOffsets {
-            layers: parse_layers(data)?,
+            layers,
             ripples: vec![],
         });
     }
@@ -1017,6 +1031,41 @@ mod tests {
             let speed_info = json!({ "config": config, "supSpeed": true });
             assert_eq!(scene_speed_config(&speed_info), None, "{config}");
         }
+    }
+
+    /// Fire (H16B0): six layers behind a 0x0a marker, with nothing else
+    /// around them
+    const H16B0_FIRE_PARAM: &str = "CgYmIgAAAgIB5pUAABQUAPQUA/8qAP8AAP88ABcA9xMA+QAAAwABAv8gMgAAAQIB5pUAABQUAgAUAf8WABcA+QMA+QAAAwABAv8pAAAAAgACrzEDzBQU2VkDzBQUA/QUAv8AAP8tAAAAgAAAgAAAAwABAv8gJgAAAQIB5pUAgBQUAgAUAf83ABcA9wMA9wAAAwABAv8mNgAAAgIB5lUAgBQUAPQUA/8qAP8AAP8xABUA9xEA+QAAAwABAv8mAAIIBAIB5lUAABQUAPQUA/8qAP8AAP8xABUA9xMA+QAAAwABAv8=";
+    const H16B0_FIRE_SPEED_INFO: &str = r#"{"config": "[{\"page\":0,\"moveIn\":[237,244,247,252],\"moveAll\":[239,247,249,255],\"defaultIndex\":2},{\"moveIn\":[237,244,249,252],\"page\":1,\"defaultIndex\":2},{\"defaultIndex\":2,\"bright\":[{\"brightValue\":[201,201,204,204],\"brightPage\":\"0\"},{\"brightValue\":[201,204,204,204],\"brightPage\":\"1\"}],\"page\":2},{\"page\":3,\"moveIn\":[237,242,247,249],\"defaultIndex\":2},{\"defaultIndex\":2,\"moveAll\":[237,244,249,255],\"page\":4,\"moveIn\":[234,242,247,252]},{\"moveIn\":[234,242,247,249],\"defaultIndex\":2,\"page\":5,\"moveAll\":[237,244,249,252]}]", "speedIndex": 0, "supSpeed": true}"#;
+
+    #[test]
+    fn test_apply_speed_marked_layers() {
+        let speed_info: JsonValue = serde_json::from_str(H16B0_FIRE_SPEED_INFO).unwrap();
+        let config = scene_speed_config(&speed_info)
+            .unwrap()
+            .for_scene(H16B0_FIRE_PARAM)
+            .unwrap();
+
+        // The catalog holds the scene at its default speed, so applying
+        // that changes nothing if we have found the right bytes
+        let original = decode(H16B0_FIRE_PARAM);
+        assert_eq!(
+            decode(&apply_scene_speed(H16B0_FIRE_PARAM, &config, 2).unwrap()),
+            original
+        );
+
+        let slowest = decode(&apply_scene_speed(H16B0_FIRE_PARAM, &config, 0).unwrap());
+        assert_eq!(slowest.len(), original.len());
+        let changed: Vec<(u8, u8)> = original
+            .iter()
+            .zip(&slowest)
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (*a, *b))
+            .collect();
+        // moveIn and moveAll of the first layer are among them
+        assert!(changed.contains(&(247, 237)), "{changed:?}");
+        assert!(changed.contains(&(249, 239)), "{changed:?}");
+        assert_eq!(slowest[0], 0x0a);
     }
 
     /// Dusk (H60B0): a combined scene with one layer and one ripple

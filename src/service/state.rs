@@ -1005,7 +1005,45 @@ impl State {
             let color = color.or(levels.get(&key).and_then(|level| level.color));
             levels.insert(key, SegmentLevel::reset(color));
         }
+        drop(levels);
+
+        // The same goes for the zones that are made up of segments
+        let mut zones = self.zone_states.lock().await;
+        for zone in crate::lan_parts::zones(&device.sku) {
+            if zone.segments().is_none() {
+                continue;
+            }
+            if let Some(state) = zones.get_mut(&(device.id.clone(), zone.id.to_string())) {
+                state.color = color.or(state.color);
+                state.brightness = Some(100);
+            }
+        }
         Ok(())
+    }
+
+    /// Records that the segments in `mask` have been given a color or
+    /// brightness other than through `device_lan_segment_command`
+    pub async fn note_lan_segments_set(
+        &self,
+        device_id: &str,
+        mask: u32,
+        color: Option<crate::lan_api::DeviceColor>,
+        brightness: Option<u8>,
+    ) {
+        if color.is_none() && brightness.is_none() {
+            return;
+        }
+        let mut levels = self.segment_levels.lock().await;
+        for segment in (0..24).filter(|segment| mask & (1 << segment) != 0) {
+            let level = levels
+                .entry((device_id.to_string(), segment))
+                .or_insert(SegmentLevel::reset(None));
+            level.color = color.or(level.color);
+            if let Some(brightness) = brightness {
+                level.brightness = brightness.max(1);
+                level.off = false;
+            }
+        }
     }
 
     /// What we last set a segment of a device to, if we know

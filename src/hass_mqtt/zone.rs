@@ -36,7 +36,9 @@ impl ZoneLight {
         let id = topic_safe_id(device);
 
         let (color_mode, min_mireds, max_mireds) = match zone.kind {
-            ZoneKind::Color | ZoneKind::MaskedColor(_) => ("rgb", None, None),
+            ZoneKind::Color | ZoneKind::MaskedColor(_) | ZoneKind::Segments(_) => {
+                ("rgb", None, None)
+            }
             ZoneKind::White {
                 min_kelvin,
                 max_kelvin,
@@ -144,6 +146,32 @@ struct ZoneLightCommand {
     brightness: Option<u8>,
 }
 
+/// The packets that switch a zone on or off, and that put back the zone
+/// that the device switches along with it, if there is one
+async fn power_packets(
+    state: &StateHandle,
+    device: &ServiceDevice,
+    zone: &LightZone,
+    on: bool,
+) -> Vec<Vec<u8>> {
+    let mut packets = vec![zone.power(on)];
+    if let Some(other) = zone
+        .restores
+        .and_then(|id| lan_parts::zone(&device.sku, id))
+    {
+        // A zone that we know nothing of is on, as that is how the
+        // device starts out
+        let other_on = state
+            .lan_zone_state(&device.id, other.id)
+            .await
+            .is_none_or(|other| other.on);
+        if other_on != on {
+            packets.push(other.power(other_on));
+        }
+    }
+    packets
+}
+
 /// HASS is sending a command to one of the zones of a light
 pub async fn mqtt_zone_light_command(
     Payload(payload): Payload<String>,
@@ -161,9 +189,8 @@ pub async fn mqtt_zone_light_command(
             .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
         log::info!("Command for {device} {}: {payload}", zone.name);
 
-        state
-            .device_send_lan_packets(&device, vec![zone.power(false)])
-            .await?;
+        let packets = power_packets(&state, &device, zone, false).await;
+        state.device_send_lan_packets(&device, packets).await?;
         state
             .update_lan_zone_state(&device.id, zone.id, |zone| zone.on = false)
             .await;
@@ -189,7 +216,17 @@ pub async fn mqtt_zone_light_command(
         state.device_light_power_on(&device, true).await?;
     }
 
-    let mut packets = vec![zone.power(true)];
+    // Switching a zone that takes another one along with it makes that
+    // one flash, so don't when we know that there is no need
+    let known_on = state
+        .lan_zone_state(&device.id, zone.id)
+        .await
+        .is_some_and(|zone| zone.on);
+    let mut packets = if zone.restores.is_some() && known_on {
+        vec![]
+    } else {
+        power_packets(&state, &device, zone, true).await
+    };
     if let Some(color) = command.color {
         packets.extend(zone.color(color));
     }
@@ -199,7 +236,14 @@ pub async fn mqtt_zone_light_command(
     if let Some(brightness) = command.brightness {
         packets.push(zone.brightness(brightness));
     }
-    state.device_send_lan_packets(&device, packets).await?;
+    if !packets.is_empty() {
+        state.device_send_lan_packets(&device, packets).await?;
+    }
+    if let Some(mask) = zone.segments() {
+        state
+            .note_lan_segments_set(&device.id, mask, command.color, command.brightness)
+            .await;
+    }
 
     let has_color = zone.color(DeviceColor { r: 0, g: 0, b: 0 }).is_some();
     state

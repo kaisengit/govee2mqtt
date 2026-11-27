@@ -252,7 +252,10 @@ impl DeviceLight {
         };
 
         let name = match segment {
-            Some(n) => Some(format!("Segment {:03}", n + 1)),
+            Some(n) => Some(
+                crate::lan_parts::segment_name(&device.sku, n)
+                    .unwrap_or_else(|| format!("Segment {:03}", n + 1)),
+            ),
             None if device_type == DeviceType::Humidifier => Some("Night Light".to_string()),
             None => None,
         };
