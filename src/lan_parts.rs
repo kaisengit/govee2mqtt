@@ -190,16 +190,22 @@ pub fn gradient(on: bool) -> Vec<u8> {
     vec![0x33, 0xa3, on as u8]
 }
 
-/// The number of positions that can be painted individually, for those
-/// models that we know to accept a painting via the LAN API. On the
-/// H16B0, found by painting on the device, the bar has 6 for each of
-/// its segments and the rings have 2 for each of theirs, in the order
-/// of the segments.
-pub fn paint_positions(sku: &str) -> Option<usize> {
+/// The positions that can be painted individually, from the top of the
+/// device to its bottom, for those models that we know to accept a
+/// painting via the LAN API. On the H16B0, found by painting on the
+/// device, the bar has 6 for each of its segments, counted from its
+/// bottom, and below the bar the upper and then the lower ring have 2
+/// for each of theirs.
+pub fn paint_order(sku: &str) -> Option<Vec<u8>> {
     match sku {
-        "H16B0" => Some(66),
+        "H16B0" => Some((0..48).rev().chain(48..66).collect()),
         _ => None,
     }
+}
+
+/// The number of positions that can be painted individually
+pub fn paint_positions(sku: &str) -> Option<usize> {
+    paint_order(sku).map(|order| order.len())
 }
 
 /// The name of the effect that paints a device with a blend of colors
@@ -277,23 +283,24 @@ fn upload(kind: u8, body: &[u8]) -> Vec<Vec<u8>> {
 
 /// The packets that paint the device with a blend of the colors, which
 /// is what the Govee app calls "Vibrant": each position is given its
-/// own color, and the painting is then selected.
+/// own color, and the painting is then selected. The first color is
+/// that of the first of the positions, the last that of the last.
 ///
 /// The layout of the painting is that which
 /// <https://github.com/teh-hippo/ha-govee-led-ble/blob/master/tools/ble/kaitai/speculative/h607c_paint_body.ksy>
 /// assumes for the H607C.
-pub fn paint_blend(colors: &[DeviceColor], positions: usize) -> Vec<Vec<u8>> {
+pub fn paint_blend(colors: &[DeviceColor], positions: &[u8]) -> Vec<Vec<u8>> {
     const UPWARD: u8 = 9;
     if colors.is_empty() {
         return vec![];
     }
     const SELECT_PAINTING: u16 = 900;
 
-    let colors = blend(colors, positions);
+    let colors = blend(colors, positions.len());
     // direction, speed, then the brightness and color of the background
     let mut body = vec![UPWARD, 0, 100, 0, 0, 0, colors.len() as u8];
-    for (position, color) in colors.iter().enumerate() {
-        body.extend_from_slice(&[1, color.r, color.g, color.b, position as u8]);
+    for (position, color) in positions.iter().zip(&colors) {
+        body.extend_from_slice(&[1, color.r, color.g, color.b, *position]);
     }
 
     let [lo, hi] = SELECT_PAINTING.to_le_bytes();
@@ -777,7 +784,7 @@ mod tests {
         assert_eq!(blended[2], blue);
         assert_eq!(blend(&[red], 3), vec![red; 3]);
         assert_eq!(default_vibrant_slots().len(), VIBRANT_SLOTS);
-        assert!(paint_blend(&[], 66).is_empty());
+        assert!(paint_blend(&[], &[0, 1]).is_empty());
     }
 
     /// The framing is that of a painting that the H16B0 has shown
@@ -804,8 +811,15 @@ mod tests {
             DeviceColor { r: 255, g: 0, b: 0 },
             DeviceColor { r: 0, g: 0, b: 255 },
         ];
-        let packets = paint_blend(&colors, paint_positions("H16B0").unwrap());
+        let order = paint_order("H16B0").unwrap();
+        // From the top of the bar down to its bottom, then the rings
+        assert_eq!(order[..2], [47, 46]);
+        assert_eq!(order[46..50], [1, 0, 48, 49]);
+        assert_eq!(order[65], 65);
+        let packets = paint_blend(&colors, &order);
         assert_eq!(hex(packets.last().unwrap().clone()), "33050a8403");
+        // The first color is at the top of the bar
+        assert_eq!(packets[0][12..17], [1, 255, 0, 0, 47]);
         // 7 bytes of header and 5 for each of the 66 positions, in lines
         // of 17 after the first, which also holds the kind
         let body: usize = 7 + 5 * 66;

@@ -114,8 +114,9 @@ Govee app sends over bluetooth via the LAN API:
   A `Gradient` switch blends the colors of neighbouring sections into
   one another. The `Vibrant` effect paints the whole lamp with a blend
   of up to five colors, as the "Vibrant" mode of the Govee app does;
-  the colors are those of the `Vibrant Color 1`-`5` lights, and
-  switching one of those off leaves it out of the blend.
+  the colors are those of the `Vibrant Color 1`-`5` lights, from the
+  top of the bar down to the lower ring, and switching one of those off
+  leaves it out of the blend.
 * H60B0: `Ripple Light`, `Side Light` and `Lower Light` entities, and a
   `Ripple Flow Rate` number entity.
 

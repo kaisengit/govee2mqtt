@@ -1198,7 +1198,7 @@ impl State {
     /// Paints the device with a blend of its vibrant colors, which is
     /// then its active effect
     pub async fn device_lan_paint_vibrant(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
-        let positions = crate::lan_parts::paint_positions(&device.sku)
+        let positions = crate::lan_parts::paint_order(&device.sku)
             .ok_or_else(|| anyhow::anyhow!("we don't know how to paint {device}"))?;
         let colors: Vec<_> = self
             .vibrant_slots(&device.id)
@@ -1212,7 +1212,7 @@ impl State {
         if device.device_state().is_some_and(|s| !s.on) {
             self.device_light_power_on(device, true).await?;
         }
-        self.device_send_lan_packets(device, crate::lan_parts::paint_blend(&colors, positions))
+        self.device_send_lan_packets(device, crate::lan_parts::paint_blend(&colors, &positions))
             .await?;
 
         // The painting replaces what the segments were set to
