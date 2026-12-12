@@ -2,15 +2,19 @@
 //! models that we know to accept them via the LAN API; see
 //! [`crate::lan_parts`].
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::instance::EntityInstance;
+use crate::hass_mqtt::light::LightConfig;
 use crate::hass_mqtt::switch::SwitchConfig;
+use crate::lan_api::DeviceColor;
 use crate::lan_parts;
+use crate::platform_api::from_json;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, HassClient, IdParameter};
 use crate::service::state::StateHandle;
 use async_trait::async_trait;
 use mosquitto_rs::router::{Params, Payload, State};
-use serde::Serialize;
+use serde::Deserialize;
+use serde_json::json;
 
 /// Switches the blending of the colors of neighbouring segments into
 /// one another. The device doesn't report it via the LAN API, so we
@@ -86,86 +90,146 @@ pub async fn mqtt_gradient_command(
     state.notify_of_state_change(&device.id).await
 }
 
-/// <https://www.home-assistant.io/integrations/text.mqtt/>
-#[derive(Serialize, Clone, Debug)]
-pub struct TextConfig {
-    #[serde(flatten)]
-    pub base: EntityConfig,
-    pub command_topic: String,
-    pub state_topic: String,
-}
-
-/// Paints the whole device with a blend of a list of colors, which is
-/// what the Govee app calls "Vibrant". The colors are given as text,
-/// such as `#ff0000, #00ff00, #0000ff`.
-pub struct VibrantText {
-    text: TextConfig,
+/// One of the colors that the "Vibrant" effect blends, as a light so
+/// that it gets a color picker in Home Assistant. Switching it off
+/// leaves the color out of the blend.
+pub struct VibrantColorLight {
+    light: LightConfig,
     device_id: String,
     state: StateHandle,
+    slot: usize,
 }
 
-impl VibrantText {
-    pub fn new(device: &ServiceDevice, state: &StateHandle) -> Self {
+impl VibrantColorLight {
+    pub fn new(device: &ServiceDevice, state: &StateHandle, slot: usize) -> Self {
         let id = topic_safe_id(device);
+        let number = slot + 1;
         Self {
-            text: TextConfig {
+            light: LightConfig {
                 base: EntityConfig {
                     availability_topic: availability_topic(),
-                    name: Some("Vibrant Colors".to_string()),
+                    name: Some(format!("Vibrant Color {number}")),
                     device_class: None,
                     origin: Origin::default(),
                     device: Device::for_device(device),
-                    unique_id: format!("gv2mqtt-{id}-vibrant"),
-                    entity_category: None,
+                    unique_id: format!("gv2mqtt-{id}-vibrant-color-{number}"),
+                    entity_category: Some("config".to_string()),
                     icon: Some("mdi:palette".to_string()),
                 },
-                command_topic: format!("gv2mqtt/vibrant/{id}/command"),
-                state_topic: format!("gv2mqtt/vibrant/{id}/state"),
+                schema: "json".to_string(),
+                command_topic: format!("gv2mqtt/vibrant-color/{id}/{slot}/command"),
+                state_topic: format!("gv2mqtt/vibrant-color/{id}/{slot}/state"),
+                optimistic: false,
+                supported_color_modes: vec!["rgb".to_string()],
+                brightness: false,
+                brightness_scale: 100,
+                icon: Some("mdi:palette".to_string()),
+                effect: false,
+                effect_list: vec![],
+                min_mireds: None,
+                max_mireds: None,
+                payload_available: "online".to_string(),
             },
             device_id: device.id.to_string(),
             state: state.clone(),
+            slot,
         }
     }
 }
 
 #[async_trait]
-impl EntityInstance for VibrantText {
+impl EntityInstance for VibrantColorLight {
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
-        publish_entity_config("text", state, client, &self.text.base, &self.text).await
+        self.light.publish(state, client).await
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
-        match self.state.lan_painted_colors(&self.device_id).await {
-            Some(colors) => client.publish(&self.text.state_topic, colors).await,
-            None => Ok(()),
+        let slots = self.state.vibrant_slots(&self.device_id).await;
+        let Some(slot) = slots.get(self.slot) else {
+            return Ok(());
+        };
+        let light_state = if slot.on {
+            json!({
+                "state": "ON",
+                "color_mode": "rgb",
+                "color": {"r": slot.color.r, "g": slot.color.g, "b": slot.color.b},
+            })
+        } else {
+            json!({"state": "OFF"})
+        };
+        client
+            .publish_obj(&self.light.state_topic, &light_state)
+            .await
+    }
+}
+
+#[derive(Deserialize)]
+pub struct IdAndSlot {
+    id: String,
+    slot: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct VibrantColorCommand {
+    state: String,
+    color: Option<DeviceColor>,
+}
+
+pub async fn mqtt_vibrant_color_command(
+    Payload(payload): Payload<String>,
+    Params(IdAndSlot { id, slot }): Params<IdAndSlot>,
+    State(state): State<StateHandle>,
+) -> anyhow::Result<()> {
+    let slot: usize = slot.parse()?;
+    let command: VibrantColorCommand = from_json(&payload)?;
+    let device = state.resolve_device_for_control(&id).await?;
+    log::info!("Vibrant color {} for {device}: {payload}", slot + 1);
+
+    state
+        .set_vibrant_slot(&device.id, slot, command.color, command.state != "OFF")
+        .await?;
+
+    // Show the change at once if the painting is what the device shows
+    let painted = state
+        .device_by_id(&device.id)
+        .await
+        .is_some_and(|d| d.active_scene_name() == Some(lan_parts::VIBRANT_EFFECT));
+    if painted && device.device_state().is_none_or(|s| s.on) {
+        state.device_lan_paint_vibrant(&device).await
+    } else {
+        state.notify_of_state_change(&device.id).await
+    }
+}
+
+/// Removes an entity that an earlier version of ours registered with
+/// Home Assistant, which would otherwise keep it as unavailable
+pub struct RemovedEntity {
+    integration: &'static str,
+    unique_id: String,
+}
+
+impl RemovedEntity {
+    pub fn new(device: &ServiceDevice, integration: &'static str, suffix: &str) -> Self {
+        Self {
+            integration,
+            unique_id: format!("gv2mqtt-{id}-{suffix}", id = topic_safe_id(device)),
         }
     }
 }
 
-pub async fn mqtt_vibrant_command(
-    Payload(payload): Payload<String>,
-    Params(IdParameter { id }): Params<IdParameter>,
-    State(state): State<StateHandle>,
-) -> anyhow::Result<()> {
-    let colors = lan_parts::parse_colors(&payload)?;
-    let device = state.resolve_device_for_control(&id).await?;
-    let positions = lan_parts::paint_positions(&device.sku)
-        .ok_or_else(|| anyhow::anyhow!("we don't know how to paint {device}"))?;
-    log::info!("Vibrant colors for {device}: {payload}");
-
-    if device.device_state().is_some_and(|s| !s.on) {
-        state.device_light_power_on(&device, true).await?;
+#[async_trait]
+impl EntityInstance for RemovedEntity {
+    async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
+        let disco = state.get_hass_disco_prefix().await;
+        client
+            .publish(
+                format!("{disco}/{}/{}/config", self.integration, self.unique_id),
+                "",
+            )
+            .await
     }
-    state
-        .device_send_lan_packets(&device, lan_parts::paint_blend(&colors, positions))
-        .await?;
 
-    // The painting replaces any scene, and what the segments were set to
-    state
-        .device_mut(&device.sku, &device.id)
-        .await
-        .set_active_scene(None);
-    state.forget_lan_segments(&device.id).await;
-    state.set_lan_painted_colors(&device.id, &payload).await;
-    state.notify_of_state_change(&device.id).await
+    async fn notify_state(&self, _client: &HassClient) -> anyhow::Result<()> {
+        Ok(())
+    }
 }

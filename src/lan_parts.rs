@@ -202,26 +202,35 @@ pub fn paint_positions(sku: &str) -> Option<usize> {
     }
 }
 
-/// Parses a list of colors such as `#ff0000, #00ff00 0000ff`
-pub fn parse_colors(text: &str) -> anyhow::Result<Vec<DeviceColor>> {
-    let mut colors = vec![];
-    for word in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-        let hex = word.trim_start_matches('#');
-        if hex.is_empty() {
-            continue;
-        }
-        let value = match hex.len() {
-            6 => u32::from_str_radix(hex, 16).ok(),
-            _ => None,
-        }
-        .ok_or_else(|| anyhow::anyhow!("'{word}' is not a color of the form #rrggbb"))?;
-        let [_, r, g, b] = value.to_be_bytes();
-        colors.push(DeviceColor { r, g, b });
-    }
-    if !(1..=16).contains(&colors.len()) {
-        anyhow::bail!("expected 1 to 16 colors, got {}", colors.len());
-    }
-    Ok(colors)
+/// The name of the effect that paints a device with a blend of colors
+pub const VIBRANT_EFFECT: &str = "Vibrant";
+/// The number of colors that the painting is blended from, as in the
+/// Govee app
+pub const VIBRANT_SLOTS: usize = 5;
+
+/// One of the colors that a device is painted with; those that are
+/// switched off are left out
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VibrantSlot {
+    pub color: DeviceColor,
+    pub on: bool,
+}
+
+/// The colors that a device is painted with until others are chosen
+pub fn default_vibrant_slots() -> Vec<VibrantSlot> {
+    [
+        (0xff, 0x00, 0x00),
+        (0xff, 0xc8, 0x00),
+        (0x00, 0xff, 0x40),
+        (0x00, 0x60, 0xff),
+        (0xff, 0x00, 0xc8),
+    ]
+    .into_iter()
+    .map(|(r, g, b)| VibrantSlot {
+        color: DeviceColor { r, g, b },
+        on: true,
+    })
+    .collect()
 }
 
 /// Spreads the colors evenly over `count` positions, blending from
@@ -275,6 +284,9 @@ fn upload(kind: u8, body: &[u8]) -> Vec<Vec<u8>> {
 /// assumes for the H607C.
 pub fn paint_blend(colors: &[DeviceColor], positions: usize) -> Vec<Vec<u8>> {
     const UPWARD: u8 = 9;
+    if colors.is_empty() {
+        return vec![];
+    }
     const SELECT_PAINTING: u16 = 900;
 
     let colors = blend(colors, positions);
@@ -519,6 +531,9 @@ pub fn zone(sku: &str, id: &str) -> Option<&'static LightZone> {
     zones(sku).iter().find(|zone| zone.id == id)
 }
 
+/// The color temperatures that a zone of colored light can show
+pub const COLOR_ZONE_KELVIN_RANGE: (u32, u32) = (2700, 6500);
+
 const SOURCE_CONTROL: [u8; 3] = [0x33, 0x05, 0x2c];
 const SET_COLOR: u8 = 1;
 const SET_BRIGHTNESS: u8 = 2;
@@ -580,7 +595,15 @@ impl LightZone {
                 Some(self.control(SET_COLOR, &(kelvin as u16).to_be_bytes()))
             }
             ZoneKind::Segments(mask) => Some(segments_color_temperature(mask, kelvin)),
-            ZoneKind::Color | ZoneKind::MaskedColor(_) => None,
+            ZoneKind::Color | ZoneKind::MaskedColor(_) => {
+                // Found by trying it on the H60B0: the color is ignored
+                // when a color temperature follows it, and outside of
+                // this range the zone goes dark
+                let (min, max) = COLOR_ZONE_KELVIN_RANGE;
+                let kelvin = (kelvin.clamp(min, max) + 50) / 100 * 100;
+                let [hi, lo] = (kelvin as u16).to_be_bytes();
+                Some(self.control(SET_COLOR, &[0xff, 0xff, 0xff, hi, lo]))
+            }
         }
     }
 }
@@ -738,14 +761,11 @@ mod tests {
     }
 
     #[test]
-    fn colors_are_parsed_and_blended() {
-        let colors = parse_colors("#ff0000, 0000ff").unwrap();
-        assert_eq!(colors.len(), 2);
-        assert!(parse_colors("red").is_err());
-        assert!(parse_colors("").is_err());
-
-        let blended = blend(&colors, 3);
-        assert_eq!(blended[0], DeviceColor { r: 255, g: 0, b: 0 });
+    fn colors_are_blended() {
+        let red = DeviceColor { r: 255, g: 0, b: 0 };
+        let blue = DeviceColor { r: 0, g: 0, b: 255 };
+        let blended = blend(&[red, blue], 3);
+        assert_eq!(blended[0], red);
         assert_eq!(
             blended[1],
             DeviceColor {
@@ -754,8 +774,10 @@ mod tests {
                 b: 128
             }
         );
-        assert_eq!(blended[2], DeviceColor { r: 0, g: 0, b: 255 });
-        assert_eq!(blend(&colors[..1], 3), vec![colors[0]; 3]);
+        assert_eq!(blended[2], blue);
+        assert_eq!(blend(&[red], 3), vec![red; 3]);
+        assert_eq!(default_vibrant_slots().len(), VIBRANT_SLOTS);
+        assert!(paint_blend(&[], 66).is_empty());
     }
 
     /// The framing is that of a painting that the H16B0 has shown
@@ -778,7 +800,10 @@ mod tests {
 
     #[test]
     fn paint_blend_gives_each_position_a_color() {
-        let colors = parse_colors("ff0000 0000ff").unwrap();
+        let colors = [
+            DeviceColor { r: 255, g: 0, b: 0 },
+            DeviceColor { r: 0, g: 0, b: 255 },
+        ];
         let packets = paint_blend(&colors, paint_positions("H16B0").unwrap());
         assert_eq!(hex(packets.last().unwrap().clone()), "33050a8403");
         // 7 bytes of header and 5 for each of the 66 positions, in lines
@@ -823,7 +848,15 @@ mod tests {
             hex(lower.color_temperature(9000).unwrap()),
             "33052c03011964"
         );
-        assert_eq!(ripple.color_temperature(4000), None);
+        // The zones of colored light take a color temperature as well
+        assert_eq!(
+            hex(ripple.color_temperature(4000).unwrap()),
+            "33052c0101ffffff0fa0"
+        );
+        assert_eq!(
+            hex(side.color_temperature(2000).unwrap()),
+            "33052c0201ffffff0a8cff00"
+        );
 
         assert_eq!(hex(ripple_speed(ripple, 30)), "33052c01031e");
     }

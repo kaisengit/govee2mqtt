@@ -6,7 +6,7 @@ use crate::hass_mqtt::enumerator::{enumerate_all_entites, enumerate_entities_for
 use crate::hass_mqtt::humidifier::{mqtt_device_set_work_mode, mqtt_humidifier_set_target};
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::number::mqtt_number_command;
-use crate::hass_mqtt::paint::{mqtt_gradient_command, mqtt_vibrant_command};
+use crate::hass_mqtt::paint::{mqtt_gradient_command, mqtt_vibrant_color_command};
 use crate::hass_mqtt::select::mqtt_set_mode_scene;
 use crate::hass_mqtt::zone::{mqtt_ripple_speed_command, mqtt_zone_light_command};
 use crate::lan_api::DeviceColor;
@@ -868,7 +868,10 @@ async fn run_mqtt_loop(
             .route("gv2mqtt/gradient/:id/command", mqtt_gradient_command)
             .await?;
         router
-            .route("gv2mqtt/vibrant/:id/command", mqtt_vibrant_command)
+            .route(
+                "gv2mqtt/vibrant-color/:id/:slot/command",
+                mqtt_vibrant_color_command,
+            )
             .await?;
 
         tokio::time::sleep(HASS_REGISTER_DELAY).await;

@@ -213,13 +213,20 @@ impl DeviceLight {
         let effect_list = if segment.is_some() {
             vec![]
         } else {
-            match state.device_list_scenes(device).await {
+            let mut scenes = match state.device_list_scenes(device).await {
                 Ok(scenes) => scenes,
                 Err(err) => {
                     log::error!("Unable to list scenes for {device}: {err:#}");
                     vec![]
                 }
+            };
+            // The painting that we can do ourselves goes first
+            if device.lan_device.is_some()
+                && crate::lan_parts::paint_positions(&device.sku).is_some()
+            {
+                scenes.insert(0, crate::lan_parts::VIBRANT_EFFECT.to_string());
             }
+            scenes
         };
 
         let mut supported_color_modes = vec![];

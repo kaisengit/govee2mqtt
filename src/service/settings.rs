@@ -11,6 +11,9 @@ pub struct Settings {
     /// default speed, which is 50%.
     #[serde(default)]
     pub default_effect_speed: HashMap<String, u8>,
+    /// The colors that the "Vibrant" effect blends, by device id
+    #[serde(default)]
+    pub vibrant_colors: HashMap<String, Vec<crate::lan_parts::VibrantSlot>>,
 }
 
 impl Settings {

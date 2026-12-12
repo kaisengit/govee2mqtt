@@ -6,7 +6,7 @@ use crate::hass_mqtt::humidifier::Humidifier;
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::light::DeviceLight;
 use crate::hass_mqtt::number::WorkModeNumber;
-use crate::hass_mqtt::paint::{GradientSwitch, VibrantText};
+use crate::hass_mqtt::paint::{GradientSwitch, RemovedEntity, VibrantColorLight};
 use crate::hass_mqtt::scene::SceneConfig;
 use crate::hass_mqtt::select::{SceneModeSelect, WorkModeSelect};
 use crate::hass_mqtt::sensor::{CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic};
@@ -244,7 +244,10 @@ pub async fn enumerate_entities_for_device(
             entities.add(GradientSwitch::new(d, state));
         }
         if lan_parts::paint_positions(&d.sku).is_some() {
-            entities.add(VibrantText::new(d, state));
+            for slot in 0..lan_parts::VIBRANT_SLOTS {
+                entities.add(VibrantColorLight::new(d, state, slot));
+            }
+            entities.add(RemovedEntity::new(d, "text", "vibrant"));
         }
     }
     Ok(())

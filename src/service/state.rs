@@ -34,8 +34,6 @@ pub struct State {
     zone_states: Mutex<HashMap<(String, String), ZoneState>>,
     /// Whether we last switched the blending of segment colors on
     gradient_by_id: Mutex<HashMap<String, bool>>,
-    /// The colors that each device was last painted with
-    painted_colors_by_id: Mutex<HashMap<String, String>>,
     lan_client: Mutex<Option<LanClient>>,
     platform_client: Mutex<Option<GoveeApiClient>>,
     undoc_client: Mutex<Option<GoveeUndocumentedApi>>,
@@ -58,6 +56,9 @@ const POWER_OFF_WINDOW: Duration = Duration::from_secs(10);
 /// How long after a command for a device we still consider an "on" for
 /// one of its parts to have been sent together with it
 const PART_ON_WINDOW: Duration = Duration::from_secs(2);
+/// How long a device is given to report that it has switched on or off
+/// before it is asked again
+const LAN_TURN_SETTLE: Duration = Duration::from_millis(1500);
 /// The effect speed percentage that corresponds to a scene's own
 /// default speed; see `scene_param::value_for_percent`
 pub const DEFAULT_SPEED_PERCENT: u8 = 50;
@@ -424,12 +425,26 @@ impl State {
         device: &LanDevice,
         acceptor: F,
     ) -> anyhow::Result<()> {
+        self.poll_lan_api_for(device, acceptor, Duration::from_secs(5))
+            .await?;
+        Ok(())
+    }
+
+    /// Polls the device until it reports a status that `acceptor` is
+    /// satisfied with, for at most `timeout`. Returns whether it did.
+    async fn poll_lan_api_for<F: Fn(&LanDeviceStatus) -> bool>(
+        self: &Arc<Self>,
+        device: &LanDevice,
+        acceptor: F,
+        timeout: Duration,
+    ) -> anyhow::Result<bool> {
         match self.get_lan_client().await {
             Some(client) => {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + timeout;
+                let mut accepted = false;
                 while Instant::now() <= deadline {
                     let status = client.query_status(device).await?;
-                    let accepted = (acceptor)(&status);
+                    accepted = (acceptor)(&status);
                     self.device_mut(&device.sku, &device.device)
                         .await
                         .set_lan_device_status(status);
@@ -439,10 +454,53 @@ impl State {
                     sleep(Duration::from_millis(100)).await;
                 }
                 self.notify_of_state_change(&device.device).await?;
-                Ok(())
+                Ok(accepted)
             }
             None => anyhow::bail!("no lan client"),
         }
+    }
+
+    /// Switches a device on or off via the LAN API.
+    ///
+    /// The request is a single datagram that the device doesn't
+    /// acknowledge, and now and then one has no effect, most noticeably
+    /// when several devices are switched at once. The device does report
+    /// its power state though, so we ask again until it has changed.
+    async fn lan_turn(
+        self: &Arc<Self>,
+        device: &Device,
+        lan_dev: &LanDevice,
+        on: bool,
+    ) -> anyhow::Result<()> {
+        const ATTEMPTS: usize = 3;
+        for attempt in 1..=ATTEMPTS {
+            lan_dev.send_turn(on).await?;
+            let timeout = if attempt < ATTEMPTS {
+                LAN_TURN_SETTLE
+            } else {
+                Duration::from_secs(5)
+            };
+            if self
+                .poll_lan_api_for(lan_dev, |status| status.on == on, timeout)
+                .await?
+            {
+                return Ok(());
+            }
+            if attempt < ATTEMPTS {
+                log::warn!(
+                    "{device} still reports power {} after being switched {}; \
+                     sending the request again (attempt {} of {ATTEMPTS})",
+                    if on { "off" } else { "on" },
+                    if on { "on" } else { "off" },
+                    attempt + 1
+                );
+            }
+        }
+        log::warn!(
+            "{device} did not switch {} after {ATTEMPTS} attempts",
+            if on { "on" } else { "off" }
+        );
+        Ok(())
     }
 
     pub async fn device_control<V: Into<JsonValue>>(
@@ -486,8 +544,7 @@ impl State {
 
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} light power state");
-            lan_dev.send_turn(on).await?;
-            self.poll_lan_api(lan_dev, |status| status.on == on).await?;
+            self.lan_turn(device, lan_dev, on).await?;
             return Ok(());
         }
 
@@ -519,8 +576,7 @@ impl State {
     ) -> anyhow::Result<()> {
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} power state");
-            lan_dev.send_turn(on).await?;
-            self.poll_lan_api(lan_dev, |status| status.on == on).await?;
+            self.lan_turn(device, lan_dev, on).await?;
             return Ok(());
         }
 
@@ -812,6 +868,13 @@ impl State {
         device: &Device,
         scene: &str,
     ) -> anyhow::Result<()> {
+        if scene == crate::lan_parts::VIBRANT_EFFECT
+            && device.lan_device.is_some()
+            && crate::lan_parts::paint_positions(&device.sku).is_some()
+        {
+            return self.device_lan_paint_vibrant(device).await;
+        }
+
         // TODO: some plumbing to maintain offline scene controls for preferred-LAN control
         let avoid_platform_api = device.avoid_platform_api();
 
@@ -1087,20 +1150,77 @@ impl State {
             .insert(device_id.to_string(), on);
     }
 
-    /// The colors that the device was last painted with, as they were given
-    pub async fn lan_painted_colors(&self, device_id: &str) -> Option<String> {
-        self.painted_colors_by_id
-            .lock()
-            .await
+    /// The colors that the "Vibrant" effect blends for the device
+    pub async fn vibrant_slots(&self, device_id: &str) -> Vec<crate::lan_parts::VibrantSlot> {
+        let mut settings = self.settings.lock().await;
+        let mut slots = settings
+            .get_or_insert_with(|| Settings::load(&crate::cache::settings_file_name()))
+            .vibrant_colors
             .get(device_id)
             .cloned()
+            .unwrap_or_default();
+        let defaults = crate::lan_parts::default_vibrant_slots();
+        slots.truncate(defaults.len());
+        let missing = defaults.into_iter().skip(slots.len());
+        slots.extend(missing);
+        slots
     }
 
-    pub async fn set_lan_painted_colors(&self, device_id: &str, colors: &str) {
-        self.painted_colors_by_id
-            .lock()
+    /// Changes one of the colors that the "Vibrant" effect blends.
+    /// The last one that is on stays on, as there is no painting
+    /// without a color.
+    pub async fn set_vibrant_slot(
+        &self,
+        device_id: &str,
+        index: usize,
+        color: Option<crate::lan_api::DeviceColor>,
+        on: bool,
+    ) -> anyhow::Result<()> {
+        let mut slots = self.vibrant_slots(device_id).await;
+        let slot = slots
+            .get_mut(index)
+            .ok_or_else(|| anyhow::anyhow!("there is no vibrant color {}", index + 1))?;
+        if let Some(color) = color {
+            slot.color = color;
+        }
+        slot.on = on;
+        if !slots.iter().any(|slot| slot.on) {
+            slots[index].on = true;
+        }
+
+        let path = crate::cache::settings_file_name();
+        let mut settings = self.settings.lock().await;
+        let settings = settings.get_or_insert_with(|| Settings::load(&path));
+        settings.vibrant_colors.insert(device_id.to_string(), slots);
+        settings.save(&path)
+    }
+
+    /// Paints the device with a blend of its vibrant colors, which is
+    /// then its active effect
+    pub async fn device_lan_paint_vibrant(self: &Arc<Self>, device: &Device) -> anyhow::Result<()> {
+        let positions = crate::lan_parts::paint_positions(&device.sku)
+            .ok_or_else(|| anyhow::anyhow!("we don't know how to paint {device}"))?;
+        let colors: Vec<_> = self
+            .vibrant_slots(&device.id)
             .await
-            .insert(device_id.to_string(), colors.to_string());
+            .into_iter()
+            .filter(|slot| slot.on)
+            .map(|slot| slot.color)
+            .collect();
+        log::info!("Painting {device} with a blend of {} colors", colors.len());
+
+        if device.device_state().is_some_and(|s| !s.on) {
+            self.device_light_power_on(device, true).await?;
+        }
+        self.device_send_lan_packets(device, crate::lan_parts::paint_blend(&colors, positions))
+            .await?;
+
+        // The painting replaces what the segments were set to
+        self.forget_lan_segments(&device.id).await;
+        self.device_mut(&device.sku, &device.id)
+            .await
+            .set_active_scene(Some(crate::lan_parts::VIBRANT_EFFECT));
+        self.notify_of_state_change(&device.id).await
     }
 
     /// What we last set a segment of a device to, if we know

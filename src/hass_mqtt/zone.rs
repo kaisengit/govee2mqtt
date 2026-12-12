@@ -36,7 +36,14 @@ impl ZoneLight {
         let id = topic_safe_id(device);
 
         let (color_modes, min_mireds, max_mireds) = match zone.kind {
-            ZoneKind::Color | ZoneKind::MaskedColor(_) => (vec!["rgb"], None, None),
+            ZoneKind::Color | ZoneKind::MaskedColor(_) => {
+                let (min, max) = lan_parts::COLOR_ZONE_KELVIN_RANGE;
+                (
+                    vec!["rgb", "color_temp"],
+                    Some(kelvin_to_mired(max)),
+                    Some(kelvin_to_mired(min)),
+                )
+            }
             ZoneKind::Segments(_) => {
                 match device
                     .get_color_temperature_range()
