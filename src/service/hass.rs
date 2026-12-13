@@ -135,7 +135,11 @@ impl HassClient {
 
         // Mark as available
         log::trace!("register_with_hass: mark as online");
-        self.publish(availability_topic(), "online")
+        // Retained, so that hass learns of it whenever it subscribes: it
+        // may still be busy starting up when we send this, and it would
+        // otherwise show the entities as unavailable until we restart
+        self.client
+            .publish(availability_topic(), "online", QoS::AtMostOnce, true)
             .await
             .context("online -> availability_topic")?;
 
@@ -934,7 +938,8 @@ pub async fn spawn_hass_integration(
     let mqtt_password = args.mqtt_password()?;
     let mqtt_port = args.mqtt_port()?;
 
-    client.set_last_will(availability_topic(), "offline", QoS::AtMostOnce, false)?;
+    // Retained, to replace the retained "online" when we go away
+    client.set_last_will(availability_topic(), "offline", QoS::AtMostOnce, true)?;
 
     if mqtt_username.is_some() != mqtt_password.is_some() {
         log::error!(
