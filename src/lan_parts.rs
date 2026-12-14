@@ -170,6 +170,12 @@ fn kelvin_step(kelvin: u32) -> u32 {
     (kelvin.clamp(1000, 10000) + 50) / 100 * 100
 }
 
+/// The color that is closest to the white of the color temperature
+pub fn kelvin_color(kelvin: u32) -> DeviceColor {
+    let [r, g, b] = KELVIN_COLORS[(kelvin_step(kelvin) as usize - 1000) / 100];
+    DeviceColor { r, g, b }
+}
+
 pub fn segments_color_temperature(mask: u32, kelvin: u32) -> Vec<u8> {
     let kelvin = kelvin_step(kelvin);
     let [r, g, b] = KELVIN_COLORS[(kelvin as usize - 1000) / 100];
@@ -785,6 +791,10 @@ mod tests {
         assert_eq!(blend(&[red], 3), vec![red; 3]);
         assert_eq!(default_vibrant_slots().len(), VIBRANT_SLOTS);
         assert!(paint_blend(&[], &[0, 1]).is_empty());
+        // Warm white has more red than blue, and the range is clamped
+        let warm = kelvin_color(2700);
+        assert!(warm.r == 255 && warm.b < warm.g && warm.g < warm.r);
+        assert_eq!(kelvin_color(100), kelvin_color(1000));
     }
 
     /// The framing is that of a painting that the H16B0 has shown

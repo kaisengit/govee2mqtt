@@ -1120,12 +1120,14 @@ impl State {
             let previous = levels.get(&key).copied();
             let mut level = SegmentLevel::reset(previous.and_then(|level| level.color));
             level.kelvin = previous.and_then(|level| level.kelvin);
-            if kelvin.is_some() && !segments_have_kelvin {
-                // The segments are white now, but have no way to say so
-                level.color = None;
-                level.kelvin = None;
-            } else {
-                level.set_color(color, kelvin);
+            match kelvin {
+                Some(kelvin) if !segments_have_kelvin => {
+                    // The segments have that white now, but only have
+                    // a color to say so with
+                    level.color = Some(crate::lan_parts::kelvin_color(kelvin));
+                    level.kelvin = None;
+                }
+                _ => level.set_color(color, kelvin),
             }
             levels.insert(key, level);
         }
