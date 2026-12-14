@@ -5,9 +5,13 @@ for running Govee lamps **without an API key and without the cloud**:
 everything here goes through the LAN API. It adds what the Govee app can
 do with four lamps and Home Assistant couldn't.
 
-It is based on upstream as of April 2026 (`6f5a844`). The aim is to
-offer the changes upstream in small pieces; until then, this is where
-they live.
+It is based on upstream as of April 2026 (`6f5a844`).
+
+**This is a reference, not a maintained project.** It is what runs in
+one household, published so that the findings aren't lost: the aim is
+for them to end up upstream or in a maintained fork such as
+[govee2mqtt-revived](https://github.com/fleshinachair/govee2mqtt-revived).
+It won't follow upstream, and issues may go unanswered.
 
 ## What it adds
 
@@ -64,6 +68,6 @@ use it as `docs/DOCKER.md` describes for the upstream image.
 
 ## Feedback
 
-If you have one of these lamps and something differs, or you have probed
-another model, an issue with the model, what you sent and what the lamp
-did is very welcome.
+If you have probed another model, or one of these lamps behaves
+differently for you, the most useful place for that is a project that is
+maintained; see above.
