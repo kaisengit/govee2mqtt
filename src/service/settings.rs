@@ -29,7 +29,18 @@ impl Settings {
             }
         };
         serde_json::from_slice(&data).unwrap_or_else(|err| {
-            log::error!("Unable to parse settings in {path:?}, using defaults: {err:#}");
+            // Keep what is there, as the next save replaces the file
+            let kept = path.with_extension("json.bad");
+            match std::fs::copy(path, &kept) {
+                Ok(_) => log::error!(
+                    "Unable to parse settings in {path:?}, using defaults; \
+                     a copy is kept as {kept:?}: {err:#}"
+                ),
+                Err(copy_err) => log::error!(
+                    "Unable to parse settings in {path:?}, using defaults, \
+                     and unable to keep a copy ({copy_err:#}): {err:#}"
+                ),
+            }
             Self::default()
         })
     }
@@ -67,7 +78,10 @@ mod tests {
 
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+        let kept = path.with_extension("json.bad");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"not json");
 
+        std::fs::remove_file(&kept).unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 }

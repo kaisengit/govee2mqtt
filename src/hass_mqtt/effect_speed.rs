@@ -134,7 +134,7 @@ pub async fn mqtt_effect_speed_command(
     if !(0.0..=100.0).contains(&value) {
         anyhow::bail!("invalid speed {value} for {id}");
     }
-    let device = state.resolve_device_for_control(&id).await?;
+    let device = state.resolve_device_for_part_control(&id).await?;
 
     state
         .device_set_scene_speed(&device, value.round() as u8)

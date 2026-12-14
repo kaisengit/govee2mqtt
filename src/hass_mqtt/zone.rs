@@ -224,7 +224,7 @@ pub async fn mqtt_zone_light_command(
         return Ok(());
     }
 
-    let device = state.resolve_device_for_control(&id).await?;
+    let device = state.resolve_device_for_part_control(&id).await?;
     let zone = lan_parts::zone(&device.sku, &zone)
         .ok_or_else(|| anyhow::anyhow!("{device} has no zone named {zone}"))?;
     log::info!("Command for {device} {}: {payload}", zone.name);
@@ -256,6 +256,15 @@ pub async fn mqtt_zone_light_command(
     }
     if !packets.is_empty() {
         state.device_send_lan_packets(&device, packets).await?;
+    }
+    // Setting segments ends a running scene
+    let sets_segments =
+        command.color.is_some() || command.color_temp.is_some() || command.brightness.is_some();
+    if zone.segments().is_some() && sets_segments {
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_active_scene(None);
     }
     // A zone has either a color or a color temperature; not every
     // zone can take both
@@ -347,7 +356,7 @@ pub async fn mqtt_ripple_speed_command(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let device = state.resolve_device_for_control(&id).await?;
+    let device = state.resolve_device_for_part_control(&id).await?;
     let zone = lan_parts::ripple_zone(&device.sku)
         .ok_or_else(|| anyhow::anyhow!("{device} has no ripple zone"))?;
 

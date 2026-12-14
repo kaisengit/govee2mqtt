@@ -148,23 +148,46 @@ impl State {
         self.coordinate(device, generation).await
     }
 
-    /// Records that the device is about to be asked to power off as a
-    /// whole. Call this as soon as the request is known, before waiting
-    /// for the device; see `resolve_device_for_part_off`.
-    pub async fn note_power_off_request(&self, label: &str) {
-        if let Some(device) = self.resolve_device(label).await {
-            self.power_off_requested_by_id
-                .lock()
-                .await
-                .insert(device.id, Instant::now());
-        }
+    /// Resolve a device in order to control one of its parts or settings,
+    /// such as a segment, a zone or the speed of its effects.
+    /// Unlike `resolve_device_for_control`, this leaves a running
+    /// transition of the device as a whole alone: Home Assistant sends a
+    /// command for a group of lights to the device and to each of its
+    /// parts, and those for the parts must not stop the transition that
+    /// the one for the device has started.
+    pub async fn resolve_device_for_part_control(
+        self: &Arc<Self>,
+        label: &str,
+    ) -> anyhow::Result<Coordinator> {
+        let device = self
+            .resolve_device(label)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("device '{label}' not found"))?;
+        let generation = self
+            .control_generation_by_id
+            .lock()
+            .await
+            .get(&device.id)
+            .copied()
+            .unwrap_or(0);
+        self.coordinate(device, generation).await
     }
 
-    /// Records that a command for the device as a whole has arrived.
+    /// Records that a command for the device as a whole has arrived, and
+    /// whether it asks the device to power off.
     /// Call this as soon as the command is known, before waiting for the
     /// device; see `part_on_belongs_to_device_command`.
-    pub async fn note_device_command(&self, label: &str) {
+    pub async fn note_device_command(&self, label: &str, off: bool) {
         if let Some(device) = self.resolve_device(label).await {
+            {
+                // A command other than "off" takes back an earlier "off"
+                let mut requested = self.power_off_requested_by_id.lock().await;
+                if off {
+                    requested.insert(device.id.clone(), Instant::now());
+                } else {
+                    requested.remove(&device.id);
+                }
+            }
             self.device_command_by_id
                 .lock()
                 .await
@@ -211,7 +234,7 @@ impl State {
     ) -> anyhow::Result<Option<Coordinator>> {
         // Allow for the request for the device to arrive after this one
         sleep(PART_OFF_SETTLE).await;
-        let coordinator = self.resolve_device_for_control(label).await?;
+        let coordinator = self.resolve_device_for_part_control(label).await?;
 
         let requested = self
             .power_off_requested_by_id
@@ -902,23 +925,39 @@ impl State {
                 .await
                 .filter(|percent| *percent != DEFAULT_SPEED_PERCENT)
             {
-                let effect = crate::undoc_api::find_scene_for_device(&device.sku, scene).await?;
-                if effect.is_some_and(|effect| effect.speed.is_some()) {
-                    speed = Some(percent);
+                match crate::undoc_api::find_scene_for_device(&device.sku, scene).await {
+                    Ok(effect) => {
+                        if effect.is_some_and(|effect| effect.speed.is_some()) {
+                            speed = Some(percent);
+                        }
+                    }
+                    Err(err) => log::warn!(
+                        "Unable to look up the speed of scene {scene} for {device}, \
+                         starting it at its default speed: {err:#}"
+                    ),
                 }
             }
 
-            match speed {
-                Some(percent) => {
-                    log::info!("Starting scene {scene} for {device} at {percent}% speed");
-                    lan_dev
-                        .set_scene_by_name_with_speed(
-                            scene,
-                            Some(crate::scene_param::SceneSpeed::Percent(percent)),
-                        )
-                        .await?;
+            if let Some(percent) = speed {
+                log::info!("Starting scene {scene} for {device} at {percent}% speed");
+                if let Err(err) = lan_dev
+                    .set_scene_by_name_with_speed(
+                        scene,
+                        Some(crate::scene_param::SceneSpeed::Percent(percent)),
+                    )
+                    .await
+                {
+                    // Not every scene that says it has a speed is in a
+                    // form that we know how to change the speed of
+                    log::warn!(
+                        "Unable to start scene {scene} for {device} at {percent}% speed, \
+                         starting it at its default speed: {err:#}"
+                    );
+                    speed = None;
                 }
-                None => lan_dev.set_scene_by_name(scene).await?,
+            }
+            if speed.is_none() {
+                lan_dev.set_scene_by_name(scene).await?;
             }
 
             {
@@ -1047,6 +1086,10 @@ impl State {
             crate::lan_parts::segment_command(segment, previous, on, color, brightness, kelvin);
         if !packets.is_empty() {
             self.device_send_lan_packets(device, packets).await?;
+            // Setting a segment ends a running scene
+            self.device_mut(&device.sku, &device.id)
+                .await
+                .set_active_scene(None);
         }
         self.segment_levels.lock().await.insert(key, level);
         self.notify_of_state_change(&device.id).await
@@ -1068,6 +1111,7 @@ impl State {
         self.device_send_lan_packets(device, crate::lan_parts::reset_segments(count, color))
             .await?;
 
+        let segments_have_kelvin = crate::lan_parts::segments_have_color_temperature(&device.sku);
         let mut levels = self.segment_levels.lock().await;
         for segment in 0..count {
             let key = (device.id.clone(), segment);
@@ -1076,7 +1120,13 @@ impl State {
             let previous = levels.get(&key).copied();
             let mut level = SegmentLevel::reset(previous.and_then(|level| level.color));
             level.kelvin = previous.and_then(|level| level.kelvin);
-            level.set_color(color, kelvin);
+            if kelvin.is_some() && !segments_have_kelvin {
+                // The segments are white now, but have no way to say so
+                level.color = None;
+                level.kelvin = None;
+            } else {
+                level.set_color(color, kelvin);
+            }
             levels.insert(key, level);
         }
         drop(levels);
@@ -1325,12 +1375,38 @@ mod tests {
             .unwrap()
             .is_some());
 
-        state.note_power_off_request(ID).await;
+        state.note_device_command(ID, true).await;
         assert!(state
             .resolve_device_for_part_off(ID)
             .await
             .unwrap()
             .is_none());
+
+        // Switching the device on again takes the "off" back
+        state.note_device_command(ID, false).await;
+        assert!(state
+            .resolve_device_for_part_off(ID)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn part_command_leaves_transition_running() {
+        let state = state_with_device().await;
+        let generation = state
+            .resolve_device_for_control(ID)
+            .await
+            .unwrap()
+            .control_generation();
+
+        drop(state.resolve_device_for_part_control(ID).await.unwrap());
+        drop(state.resolve_device_for_part_off(ID).await.unwrap());
+        assert!(state
+            .resolve_device_for_transition(ID, generation)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -1338,7 +1414,7 @@ mod tests {
         let state = state_with_device().await;
         assert!(!state.part_on_belongs_to_device_command(ID).await);
 
-        state.note_device_command(ID).await;
+        state.note_device_command(ID, false).await;
         assert!(state.part_on_belongs_to_device_command(ID).await);
 
         sleep(PART_ON_WINDOW).await;

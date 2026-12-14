@@ -395,10 +395,7 @@ async fn mqtt_light_command(
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
     let command: HassLightCommand = serde_json::from_str(&payload)?;
-    state.note_device_command(&id).await;
-    if command.state == "OFF" {
-        state.note_power_off_request(&id).await;
-    }
+    state.note_device_command(&id, command.state == "OFF").await;
 
     let device = state.resolve_device_for_control(&id).await?;
     log::info!("Command for {device}: {payload}");
@@ -616,7 +613,7 @@ async fn mqtt_light_segment_command(
             }
         }
     } else {
-        state.resolve_device_for_control(&id).await?
+        state.resolve_device_for_part_control(&id).await?
     };
     log::info!("Command for {device} segment {segment}: {payload}");
 

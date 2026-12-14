@@ -77,7 +77,7 @@ pub async fn mqtt_gradient_command(
         "OFF" => false,
         _ => anyhow::bail!("invalid gradient state {payload} for {id}"),
     };
-    let device = state.resolve_device_for_control(&id).await?;
+    let device = state.resolve_device_for_part_control(&id).await?;
     if !lan_parts::has_gradient_toggle(&device.sku) {
         anyhow::bail!("{device} has no gradient setting that we know of");
     }
@@ -182,7 +182,7 @@ pub async fn mqtt_vibrant_color_command(
 ) -> anyhow::Result<()> {
     let slot: usize = slot.parse()?;
     let command: VibrantColorCommand = from_json(&payload)?;
-    let device = state.resolve_device_for_control(&id).await?;
+    let device = state.resolve_device_for_part_control(&id).await?;
     log::info!("Vibrant color {} for {device}: {payload}", slot + 1);
 
     state

@@ -596,7 +596,7 @@ pub async fn find_scene_for_device(
 ) -> anyhow::Result<Option<SceneEffect>> {
     for category in GoveeUndocumentedApi::get_scenes_for_device(sku).await? {
         for scene in category.scenes {
-            if scene.scene_name != scene_name {
+            if !scene.scene_name.eq_ignore_ascii_case(scene_name) {
                 continue;
             }
             for effect in scene.light_effects {
